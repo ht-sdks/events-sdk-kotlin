@@ -16,9 +16,13 @@ import com.hightouch.analytics.kotlin.core.utils.clearPersistentStorage
 import com.hightouch.analytics.kotlin.core.utils.mockHTTPClient
 import com.hightouch.analytics.kotlin.core.utils.testAnalytics
 import io.mockk.*
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -35,7 +39,6 @@ import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.util.Date
 import java.util.UUID
-import java.util.concurrent.Semaphore
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AnalyticsTests {
@@ -999,63 +1002,40 @@ class AnalyticsTests {
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @TestInstance(TestInstance.Lifecycle.PER_METHOD)
 class AsyncAnalyticsTests {
+    private val testDispatcher = StandardTestDispatcher()
+    private val testScope = TestScope(testDispatcher)
     private lateinit var analytics: Analytics
-
-    private lateinit var afterPlugin: StubAfterPlugin
-
-    private lateinit var assertSemaphore: Semaphore
-
     private lateinit var actual: CapturingSlot<BaseEvent>
 
     @BeforeEach
     fun setup() {
-        assertSemaphore = Semaphore(0)
-
-        afterPlugin = spyk(StubAfterPlugin())
         actual = slot<BaseEvent>()
-        every { afterPlugin.execute(capture(actual)) } answers {
-            val input = firstArg<BaseEvent?>()
-            // since this is an after plugin, when its execute function is called,
-            // it is guaranteed that the enrichment closure has been called.
-            // so we can release the semaphore on assertions.
-            assertSemaphore.release()
-            input
-        }
-        analytics = Analytics(
+        val afterPlugin = spyk(StubAfterPlugin())
+        every { afterPlugin.execute(capture(actual)) } answers { firstArg<BaseEvent?>() }
+        analytics = testAnalytics(
             Configuration(
                 writeKey = "async-analytics-tests",
                 application = "Test",
                 storageProvider = com.hightouch.analytics.kotlin.core.utilities.InMemoryStorageProvider(),
                 autoAddSegmentDestination = false,
-            )
+            ),
+            testScope,
+            testDispatcher,
         )
-        val startupQueue = analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.StartupQueue::class)!!
-        val startedField = startupQueue.javaClass.getDeclaredField("started").apply { isAccessible = true }
-        val started = startedField.get(startupQueue) as java.util.concurrent.atomic.AtomicBoolean
-        runBlocking {
-            while (!started.get()) {
-                kotlinx.coroutines.delay(5)
-            }
-            analytics.pauseEventProcessing()
-            while (started.get()) {
-                kotlinx.coroutines.delay(5)
-            }
-        }
+        testScope.runCurrent()
+        testScope.launch { analytics.pauseEventProcessing() }
+        testScope.runCurrent()
         analytics.add(afterPlugin)
     }
 
-    private fun awaitQueuedAndResume() {
-        val startupQueue = analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.StartupQueue::class)!!
-        val queuedField = startupQueue.javaClass.getDeclaredField("queuedEvents").apply { isAccessible = true }
-        val queued = queuedField.get(startupQueue) as java.util.Queue<*>
-        runBlocking {
-            while (queued.isEmpty()) {
-                kotlinx.coroutines.delay(5)
-            }
-            analytics.resumeEventProcessing()
-        }
+    private fun resumeAndReplay() {
+        testScope.runCurrent()
+        assertFalse(actual.isCaptured)
+        testScope.launch { analytics.resumeEventProcessing() }
+        testScope.runCurrent()
     }
 
     @Test
@@ -1068,11 +1048,7 @@ class AsyncAnalyticsTests {
             it
         }
 
-        // now we have tracked event, i.e. event added to startup queue
-        // release the semaphore put on http client, so we startup queue will replay the events
-        awaitQueuedAndResume()
-        // now we need to wait for events being fully replayed before making assertions
-        assertSemaphore.acquire()
+        resumeAndReplay()
 
         assertTrue(actual.isCaptured)
         actual.captured.let {
@@ -1101,11 +1077,7 @@ class AsyncAnalyticsTests {
             it
         }
 
-        // now we have tracked event, i.e. event added to startup queue
-        // release the semaphore put on http client, so we startup queue will replay the events
-        awaitQueuedAndResume()
-        // now we need to wait for events being fully replayed before making assertions
-        assertSemaphore.acquire()
+        resumeAndReplay()
 
         val actualUserId = analytics.userId()
 
@@ -1135,11 +1107,7 @@ class AsyncAnalyticsTests {
             it
         }
 
-        // now we have tracked event, i.e. event added to startup queue
-        // release the semaphore put on http client, so we startup queue will replay the events
-        awaitQueuedAndResume()
-        // now we need to wait for events being fully replayed before making assertions
-        assertSemaphore.acquire()
+        resumeAndReplay()
 
         assertTrue(actual.isCaptured)
         actual.captured.let {
@@ -1160,11 +1128,7 @@ class AsyncAnalyticsTests {
             it
         }
 
-        // now we have tracked event, i.e. event added to startup queue
-        // release the semaphore put on http client, so we startup queue will replay the events
-        awaitQueuedAndResume()
-        // now we need to wait for events being fully replayed before making assertions
-        assertSemaphore.acquire()
+        resumeAndReplay()
 
         assertTrue(actual.isCaptured)
         actual.captured.let {
