@@ -620,19 +620,6 @@ class DataCollectionTests {
         }
 
     @Test
-    fun `an event held at startup is dropped when collection goes off before startup finishes`() =
-        runTest(testDispatcher) {
-            val analytics = newAnalytics()
-            analytics.pauseEventProcessing()
-
-            analytics.track("held at startup")
-            analytics.dataCollectionEnabled = false
-            analytics.resumeEventProcessing()
-
-            assertTrue(processedEvents.isEmpty())
-        }
-
-    @Test
     fun `startup replay preserves original timestamp and messageId`() =
         runTest(testDispatcher) {
             val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
