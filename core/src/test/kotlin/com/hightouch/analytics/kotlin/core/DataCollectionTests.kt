@@ -625,19 +625,16 @@ class DataCollectionTests {
             val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
             analytics.pauseEventProcessing()
 
-            val originalTimestamp = "2026-01-01T00:00:00.000Z"
-            val originalMessageId = "orig-msg-id"
             val event = TrackEvent(
                 event = DeviceDeletionRequest.EVENT_NAME,
                 properties = buildJsonObject {
                     put(DeviceDeletionRequest.EVENT_TYPE_PROPERTY, DeviceDeletionRequest.EVENT_TYPE)
                 },
-            ).apply {
-                timestamp = originalTimestamp
-                messageId = originalMessageId
-            }
+            )
 
             analytics.process(event)
+            val originalTimestamp = event.timestamp
+            val originalMessageId = event.messageId
             analytics.resumeEventProcessing()
 
             val delivered = processedEvents.single()
