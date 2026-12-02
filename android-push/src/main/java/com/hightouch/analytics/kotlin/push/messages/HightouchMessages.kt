@@ -431,6 +431,16 @@ object HightouchMessages {
         removeDismissed(messageId)
     }
 
+    /**
+     * Records that the user acted on a message, such as redeeming its offer, then removes it from
+     * local storage. Unlike a dismissal, a later send can deliver the same message again.
+     */
+    @JvmStatic
+    fun trackConsumed(messageId: String) {
+        trackLifecycleEvent(CepEventTracking.MESSAGE_CONSUMED, messageId)
+        deleteMessage(messageId)
+    }
+
     internal fun messageContext(messageId: String): JsonObject? =
         message(messageId)?.raw?.get("messageContext") as? JsonObject
 

@@ -150,7 +150,7 @@ class HightouchMessagesActionsTest {
         assertNull(action["url"])
     }
 
-    // trackImpression / trackDismissed
+    // trackImpression / trackDismissed / trackConsumed
 
     @Test
     fun `trackImpression emits displayed on the in-app channel`() {
@@ -178,11 +178,24 @@ class HightouchMessagesActionsTest {
     }
 
     @Test
+    fun `trackConsumed emits consumed on the in-app channel`() {
+        initializePush()
+        HightouchMessages.trackConsumed("msg-1")
+
+        val props = engagementEvents().last()
+        assertEquals(CepEventTracking.MESSAGE_CONSUMED, props.str("provider_event_type"))
+        assertEquals("in_app", props.str("channel_type"))
+        assertEquals("msg-1", props.str("message_id"))
+        assertNull(props["action"])
+    }
+
+    @Test
     fun `tracking before HightouchPush is initialized sends nothing and does not crash`() {
         HightouchMessages.trackImpression("msg-1")
         HightouchMessages.trackClick("msg-1")
         HightouchMessages.trackClick("msg-1", "left-button")
         HightouchMessages.trackDismissed("msg-1")
+        HightouchMessages.trackConsumed("msg-1")
 
         assertTrue("no engagement event should fire while push is uninitialized", engagementEvents().isEmpty())
     }
@@ -200,6 +213,18 @@ class HightouchMessagesActionsTest {
         assertEquals("camp-1", props.str("campaignId"))
         assertEquals("run-1", props.str("campaignRunId"))
         assertEquals("msg-ctx-1", props.str("message_id"))
+    }
+
+    @Test
+    fun `a consumption carries per-message context although it deletes the message`() {
+        initializeBoth(contextMessage("msg-ctx-2"))
+
+        HightouchMessages.trackConsumed("msg-ctx-2")
+
+        val props = engagementEvents().first()
+        assertEquals(CepEventTracking.MESSAGE_CONSUMED, props.str("provider_event_type"))
+        assertEquals("exec-1", props.str("executionId"))
+        assertEquals("run-1", props.str("campaignRunId"))
     }
 
     @Test
