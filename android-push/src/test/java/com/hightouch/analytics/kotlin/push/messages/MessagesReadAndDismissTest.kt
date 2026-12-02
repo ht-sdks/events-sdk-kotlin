@@ -149,6 +149,25 @@ class MessagesReadAndDismissTest {
     }
 
     @Test
+    fun `consume deletes without logging, so a sync can deliver it again`() {
+        val store = seed(listOf(message("m1"), message("m2")))
+        initializeFacade()
+        val changes = ArrayList<HightouchMessagesChange>()
+        val listener = HightouchMessagesListener { changes.add(it) }
+        HightouchMessages.addListener(listener)
+
+        HightouchMessages.trackConsumed("m1")
+        assertTrue(awaitMain { changes.any { it.removedIds == listOf("m1") } })
+
+        assertEquals(null, HightouchMessages.message("m1"))
+        assertEquals("a consumption is not a dismissal", emptySet<String>(), HightouchMessages.dismissedIds(alice))
+
+        store.seed(listOf(message("m1"), message("m2")), alice, suppressing = { HightouchMessages.dismissedIds(alice) })
+
+        assertEquals("a consumed message comes back when it is sent again", listOf("m1", "m2"), store.ids(alice))
+    }
+
+    @Test
     fun `without suppression a sync does resurrect a deleted message`() {
         val store = seed(listOf(message("m1")))
         store.delete("m1", alice)
