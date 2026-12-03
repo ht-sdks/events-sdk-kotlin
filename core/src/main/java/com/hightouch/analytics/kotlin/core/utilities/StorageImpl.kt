@@ -154,6 +154,15 @@ open class StorageImpl(
      */
     private suspend fun storeEvent(event: String) = withLock {
         var newFile = eventStream.openOrCreate(currentFile)
+        if (!newFile && eventStream.length < begin.length) {
+            // Recover from an empty or truncated-header .tmp file left by a crash right after open.
+            val path = eventStream.read().firstOrNull { File(it).name == currentFile }
+            eventStream.close()
+            if (path != null) {
+                eventStream.remove(path)
+            }
+            newFile = eventStream.openOrCreate(currentFile)
+        }
         if (newFile) {
             eventStream.write(begin)
         }
@@ -168,7 +177,7 @@ open class StorageImpl(
         }
 
         val contents = StringBuilder()
-        if (!newFile) {
+        if (!newFile && eventStream.length > begin.length) {
             contents.append(',')
         }
         contents.append(event)
@@ -202,8 +211,11 @@ open class StorageImpl(
 
     private suspend fun withLock(block: () -> Unit) {
         semaphore.acquire()
-        block()
-        semaphore.release()
+        try {
+            block()
+        } finally {
+            semaphore.release()
+        }
     }
 
     override fun close() {
