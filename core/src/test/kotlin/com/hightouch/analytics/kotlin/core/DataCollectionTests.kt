@@ -1,0 +1,578 @@
+@file:OptIn(InternalHightouchApi::class)
+
+package com.hightouch.analytics.kotlin.core
+
+import com.hightouch.analytics.kotlin.core.platform.plugins.UserInfoPlugin
+import com.hightouch.analytics.kotlin.core.utils.TestRunPlugin
+import com.hightouch.analytics.kotlin.core.utils.clearPersistentStorage
+import com.hightouch.analytics.kotlin.core.utils.mockHTTPClient
+import com.hightouch.analytics.kotlin.core.utils.testAnalytics
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.unmockkStatic
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+class DataCollectionTests {
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+    private val testScope = TestScope(testDispatcher)
+    private val processedEvents = mutableListOf<BaseEvent>()
+
+    init {
+        Telemetry.enable = false
+    }
+
+    @BeforeEach
+    fun setup() {
+        unmockkStatic(UUID::class)
+        clearPersistentStorage(WRITE_KEY)
+        mockHTTPClient()
+        processedEvents.clear()
+    }
+
+    private fun newAnalytics(dataCollectionEnabledByDefault: Boolean = true): Analytics {
+        val configuration = Configuration(
+            writeKey = WRITE_KEY,
+            application = "Test",
+            autoAddSegmentDestination = false,
+            dataCollectionEnabledByDefault = dataCollectionEnabledByDefault,
+        )
+        return testAnalytics(configuration, testScope, testDispatcher).also { analytics ->
+            analytics.add(TestRunPlugin { event -> event?.let(processedEvents::add) })
+        }
+    }
+
+    private fun processedTrackNames(): List<String> =
+        processedEvents.filterIsInstance<TrackEvent>().map { it.event }
+
+    @Test
+    fun `data collection is on by default and events are processed`() {
+        val analytics = newAnalytics()
+
+        analytics.track("collected")
+
+        assertTrue(analytics.dataCollectionEnabled)
+        assertEquals(listOf("collected"), processedTrackNames())
+    }
+
+    @Test
+    fun `a default of off drops every event type from construction`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+
+        analytics.track("dropped")
+        analytics.identify("user-1")
+        analytics.screen("Home")
+        analytics.group("group-1")
+        analytics.alias("user-2")
+
+        assertFalse(analytics.dataCollectionEnabled)
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `identify with traits only while off records traits locally without sending an event`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val traits = buildJsonObject { put("plan", "pro") }
+
+        analytics.identify(traits)
+
+        assertEquals("pro", analytics.traits()?.get("plan")?.jsonPrimitive?.content)
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `the decision is made when the event is tracked`() {
+        val analytics = newAnalytics()
+
+        analytics.track("before off")
+        analytics.dataCollectionEnabled = false
+        analytics.track("while off")
+        analytics.dataCollectionEnabled = true
+        analytics.track("after on")
+
+        assertEquals(listOf("before off", "after on"), processedTrackNames())
+    }
+
+    @Test
+    fun `identify while off still records the user locally`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+
+        analytics.identify("user-1")
+
+        assertEquals("user-1", analytics.userId())
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `a user identified while off is the one on events after turning on`() {
+        val analytics = newAnalytics()
+        analytics.identify("user-1")
+
+        analytics.dataCollectionEnabled = false
+        analytics.identify("user-2")
+        analytics.dataCollectionEnabled = true
+        analytics.track("after on")
+
+        val tracked = processedEvents.filterIsInstance<TrackEvent>().single()
+        assertEquals("user-2", tracked.userId)
+    }
+
+    @Test
+    fun `a stored off choice wins over a default of on after a restart`() {
+        newAnalytics().dataCollectionEnabled = false
+
+        val restarted = newAnalytics(dataCollectionEnabledByDefault = true)
+        restarted.track("dropped")
+
+        assertFalse(restarted.dataCollectionEnabled)
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `a stored on choice wins over a default of off after a restart`() {
+        newAnalytics(dataCollectionEnabledByDefault = false).dataCollectionEnabled = true
+
+        val restarted = newAnalytics(dataCollectionEnabledByDefault = false)
+        restarted.track("collected")
+
+        assertTrue(restarted.dataCollectionEnabled)
+        assertEquals(listOf("collected"), processedTrackNames())
+    }
+
+    @Test
+    fun `the kill switch still drops events while data collection is on`() {
+        val analytics = newAnalytics()
+
+        analytics.enabled = false
+        analytics.track("dropped")
+
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `a pre-switch event left in tmp rolls over after restart while collection is off`() = runTest(testDispatcher) {
+        val first = newAnalytics()
+        first.storage.write(Storage.Constants.Events, """{"type":"track","event":"before-restart"}""")
+        first.dataCollectionEnabled = false
+        first.storage.close()
+
+        val restarted = newAnalytics(dataCollectionEnabledByDefault = true)
+        assertFalse(restarted.dataCollectionEnabled)
+        assertTrue(restarted.pendingUploads().isEmpty())
+
+        restarted.storage.rollover()
+
+        val uploads = restarted.pendingUploads()
+        assertEquals(1, uploads.size)
+        val contents = restarted.storage.readAsStream(uploads.single())!!.bufferedReader().use { it.readText() }
+        assertTrue(contents.contains("before-restart"))
+    }
+
+    @Test
+    fun `a pre-off identify replayed after turning collection off does not overwrite the newer user`() {
+        val analytics = newAnalytics()
+        val staleIdentify = IdentifyEvent(userId = "user-1", traits = emptyJsonObject).apply {
+            anonymousId = analytics.anonymousId()
+        }
+
+        analytics.dataCollectionEnabled = false
+        analytics.identify("user-2")
+        analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.UserInfoPlugin::class)!!
+            .execute(staleIdentify)
+
+        assertEquals("user-2", analytics.userId())
+    }
+
+    @Test
+    fun `rapid identify calls preserve each event userId and keep latest userInfo`() = runTest(testDispatcher) {
+        val analytics = newAnalytics()
+        analytics.pauseEventProcessing()
+
+        analytics.identify("u1")
+        analytics.identify("u2")
+
+        assertEquals("u2", analytics.userId())
+
+        analytics.resumeEventProcessing()
+
+        val identifies = processedEvents.filterIsInstance<IdentifyEvent>()
+        assertEquals(listOf("u1", "u2"), identifies.map { it.userId })
+        assertEquals("u2", analytics.userId())
+    }
+
+    @Test
+    fun `identify followed by reset preserves the outgoing identify event and keeps userInfo reset`() = runTest(testDispatcher) {
+        val analytics = newAnalytics()
+        val anonBeforeReset = analytics.anonymousId()
+        analytics.pauseEventProcessing()
+
+        analytics.identify("u1")
+        analytics.reset()
+
+        assertEquals(null, analytics.userId())
+        assertTrue(analytics.anonymousId() != anonBeforeReset)
+
+        analytics.resumeEventProcessing()
+
+        val identify = processedEvents.filterIsInstance<IdentifyEvent>().single()
+        assertEquals("u1", identify.userId)
+        assertEquals(anonBeforeReset, identify.anonymousId)
+        assertEquals(null, analytics.userId())
+    }
+
+    @Test
+    fun `identify with traits updates userInfo synchronously when consent is on and off`() {
+        val analytics = newAnalytics()
+        analytics.identify("u1")
+
+        val onTraits = buildJsonObject { put("tier", "gold") }
+        analytics.identify(onTraits)
+        assertEquals("gold", analytics.traits()?.get("tier")?.jsonPrimitive?.content)
+        val onEvent = processedEvents.filterIsInstance<IdentifyEvent>().last()
+        assertEquals("u1", onEvent.userId)
+        assertEquals("gold", onEvent.traits["tier"]?.jsonPrimitive?.content)
+
+        analytics.dataCollectionEnabled = false
+        val offTraits = buildJsonObject { put("tier", "platinum") }
+        analytics.identify(offTraits)
+        assertEquals("u1", analytics.userId())
+        assertEquals("platinum", analytics.traits()?.get("tier")?.jsonPrimitive?.content)
+        assertEquals(2, processedEvents.filterIsInstance<IdentifyEvent>().size)
+    }
+
+    private fun newAnalyticsWithPipeline(
+        dataCollectionEnabledByDefault: Boolean = true,
+        requestFactory: RequestFactory,
+        writeKey: String = WRITE_KEY,
+    ): Analytics {
+        val configuration = Configuration(
+            writeKey = writeKey,
+            application = "Test",
+            autoAddSegmentDestination = true,
+            flushAt = 20,
+            flushInterval = 0,
+            requestFactory = requestFactory,
+            dataCollectionEnabledByDefault = dataCollectionEnabledByDefault,
+        )
+        return testAnalytics(configuration, testScope, testDispatcher)
+    }
+
+    private fun capturingRequestFactory(
+        uploadedBodies: MutableList<String>,
+        responseCodeProvider: () -> Int = { 200 },
+    ): RequestFactory = object : RequestFactory() {
+        override fun upload(apiHost: String): HttpURLConnection {
+            val stream = ByteArrayOutputStream()
+            return mockk<HttpURLConnection>(relaxed = true).also { conn ->
+                every { conn.getRequestProperty("Content-Encoding") } returns null
+                every { conn.outputStream } returns stream
+                every { conn.responseCode } answers {
+                    val code = responseCodeProvider()
+                    if (code in 200..299) {
+                        uploadedBodies.add(stream.toString(Charsets.UTF_8.name()))
+                    }
+                    code
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `rapid identify and reset with consent off update userInfo synchronously and ignore stale identify in UserInfoPlugin`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val initialAnon = analytics.anonymousId()
+
+        analytics.identify("u1")
+        analytics.identify("u2")
+        assertEquals("u2", analytics.userId())
+        assertTrue(processedEvents.isEmpty())
+
+        val delayedIdentify = IdentifyEvent("u1", emptyJsonObject).apply {
+            anonymousId = initialAnon
+        }
+        val result = analytics.find(UserInfoPlugin::class)!!.execute(delayedIdentify) as IdentifyEvent
+        assertEquals("u1", result.userId)
+        assertEquals("u2", analytics.userId())
+
+        analytics.reset()
+        assertNull(analytics.userId())
+        assertNotEquals(initialAnon, analytics.anonymousId())
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `alias followed by reset does not let UserInfoPlugin revert anonymousId`() = runTest(testDispatcher) {
+        val analytics = newAnalytics()
+        val anonBeforeReset = analytics.anonymousId()
+        analytics.pauseEventProcessing()
+
+        analytics.alias("aliased-user")
+        analytics.reset()
+        val anonAfterReset = analytics.anonymousId()
+        assertNotEquals(anonBeforeReset, anonAfterReset)
+
+        val staleAlias = AliasEvent(userId = "aliased-user", previousId = anonBeforeReset).apply {
+            anonymousId = anonBeforeReset
+        }
+        analytics.find(UserInfoPlugin::class)!!.execute(staleAlias)
+        assertEquals(anonAfterReset, analytics.anonymousId())
+
+        analytics.resumeEventProcessing()
+        assertEquals(anonAfterReset, analytics.anonymousId())
+    }
+
+    @Test
+    fun `concurrent identify and reset calls preserve valid userInfo without losing anonymousId`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val threadCount = 8
+        val iterations = 200
+        val executor = Executors.newFixedThreadPool(threadCount)
+        val startLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(threadCount)
+        val failure = AtomicReference<Throwable?>(null)
+
+        try {
+            repeat(threadCount) { threadIndex ->
+                executor.submit {
+                    try {
+                        startLatch.await()
+                        repeat(iterations) { iter ->
+                            when (iter % 3) {
+                                0 -> analytics.identify("user-$threadIndex-$iter")
+                                1 -> analytics.identify(buildJsonObject { put("iter", iter) })
+                                else -> analytics.reset()
+                            }
+                            assertTrue(analytics.anonymousId().isNotBlank())
+                            analytics.userId()
+                            analytics.traits()
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        doneLatch.countDown()
+                    }
+                }
+            }
+            startLatch.countDown()
+            doneLatch.await()
+        } finally {
+            executor.shutdownNow()
+        }
+
+        assertNull(failure.get())
+        assertTrue(analytics.anonymousId().isNotBlank())
+    }
+
+    @Test
+    fun `events held at startup are dropped when data collection turns off before startup finishes`() =
+        runTest(testDispatcher) {
+            val analytics = newAnalytics()
+            analytics.pauseEventProcessing()
+
+            analytics.track("held-track")
+            analytics.identify("u-held")
+            analytics.dataCollectionEnabled = false
+            analytics.resumeEventProcessing()
+
+            assertTrue(processedEvents.isEmpty())
+            assertEquals("u-held", analytics.userId())
+        }
+
+    @Test
+    fun `identify before startup while opted out updates local userInfo for later opt-in tracks`() =
+        runTest(testDispatcher) {
+            val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+            analytics.pauseEventProcessing()
+
+            analytics.identify("u-cold", buildJsonObject { put("plan", "pro") })
+            assertEquals("u-cold", analytics.userId())
+            assertEquals("pro", analytics.traits()?.get("plan")?.jsonPrimitive?.content)
+
+            analytics.resumeEventProcessing()
+            assertTrue(processedEvents.isEmpty())
+
+            analytics.dataCollectionEnabled = true
+            analytics.track("after-opt-in")
+
+            val delivered = processedEvents.filterIsInstance<TrackEvent>().single()
+            assertEquals("after-opt-in", delivered.event)
+            assertEquals("u-cold", delivered.userId)
+        }
+
+    @Test
+    fun `unfinished tmp batch written while opted in uploads valid JSON once after restart with collection off`() {
+        val uploaded = mutableListOf<String>()
+        val factory = capturingRequestFactory(uploaded)
+
+        val first = newAnalyticsWithPipeline(dataCollectionEnabledByDefault = true, requestFactory = factory)
+        first.track("event-1")
+        first.track("event-2")
+        first.dataCollectionEnabled = false
+        first.storage.close()
+        assertTrue(uploaded.isEmpty())
+
+        val restarted = newAnalyticsWithPipeline(dataCollectionEnabledByDefault = true, requestFactory = factory)
+        assertFalse(restarted.dataCollectionEnabled)
+
+        restarted.flush()
+        assertEquals(1, uploaded.size)
+        val batch = Json.parseToJsonElement(uploaded.single()).jsonObject["batch"]!!.jsonArray
+        assertEquals(
+            listOf("event-1", "event-2"),
+            batch.map { it.jsonObject["event"]!!.jsonPrimitive.content },
+        )
+        assertTrue(restarted.pendingUploads().isEmpty())
+
+        restarted.flush()
+        assertEquals(1, uploaded.size)
+    }
+
+    @Test
+    fun `finalized batch and unfinished tmp file both upload cleanly after restart with collection off`() =
+        runTest(testDispatcher) {
+            val first = newAnalytics(dataCollectionEnabledByDefault = true)
+            first.storage.write(Storage.Constants.Events, """{"type":"track","event":"finalized-event"}""")
+            first.storage.rollover()
+            first.storage.write(Storage.Constants.Events, """{"type":"track","event":"tmp-event"}""")
+            first.dataCollectionEnabled = false
+            first.storage.close()
+
+            val uploaded = mutableListOf<String>()
+            val restarted = newAnalyticsWithPipeline(
+                dataCollectionEnabledByDefault = true,
+                requestFactory = capturingRequestFactory(uploaded),
+            )
+            assertFalse(restarted.dataCollectionEnabled)
+
+            restarted.flush()
+
+            assertEquals(2, uploaded.size)
+            val uploadedEventNames = uploaded.flatMap { body ->
+                Json.parseToJsonElement(body).jsonObject["batch"]!!.jsonArray
+                    .map { it.jsonObject["event"]!!.jsonPrimitive.content }
+            }.toSet()
+            assertEquals(setOf("finalized-event", "tmp-event"), uploadedEventNames)
+            assertTrue(restarted.pendingUploads().isEmpty())
+
+            restarted.flush()
+            assertEquals(2, uploaded.size)
+        }
+
+    @Test
+    fun `empty and header-only tmp files left by a crash do not upload empty batches or corrupt later writes`() {
+        val scenarios = listOf("", "{\"bat", """{"batch":[""")
+        val eventsDir = File("/tmp/events-sdk-kotlin/$WRITE_KEY/events")
+
+        for (corruptPrefix in scenarios) {
+            clearPersistentStorage(WRITE_KEY)
+            eventsDir.mkdirs()
+            File(eventsDir, "$WRITE_KEY-0.tmp").writeText(corruptPrefix)
+
+            val uploaded = mutableListOf<String>()
+            val restartedOff = newAnalyticsWithPipeline(
+                dataCollectionEnabledByDefault = false,
+                requestFactory = capturingRequestFactory(uploaded),
+            )
+            restartedOff.flush()
+            assertTrue(uploaded.isEmpty())
+            assertTrue(restartedOff.pendingUploads().isEmpty())
+
+            restartedOff.dataCollectionEnabled = true
+            restartedOff.track("after-cleanup")
+            restartedOff.flush()
+            assertEquals(1, uploaded.size)
+            val cleanedBatch = Json.parseToJsonElement(uploaded.single()).jsonObject["batch"]!!.jsonArray
+            assertEquals(listOf("after-cleanup"), cleanedBatch.map { it.jsonObject["event"]!!.jsonPrimitive.content })
+
+            // Also verify writing immediately while opted in BEFORE any rollover happens.
+            clearPersistentStorage(WRITE_KEY)
+            eventsDir.mkdirs()
+            File(eventsDir, "$WRITE_KEY-0.tmp").writeText(corruptPrefix)
+
+            val directUploaded = mutableListOf<String>()
+            val restartedOn = newAnalyticsWithPipeline(
+                dataCollectionEnabledByDefault = true,
+                requestFactory = capturingRequestFactory(directUploaded),
+            )
+            restartedOn.track("write-before-rollover")
+            restartedOn.flush()
+            assertEquals(1, directUploaded.size)
+            val directBatch = Json.parseToJsonElement(directUploaded.single()).jsonObject["batch"]!!.jsonArray
+            assertEquals(
+                listOf("write-before-rollover"),
+                directBatch.map { it.jsonObject["event"]!!.jsonPrimitive.content },
+            )
+        }
+    }
+
+    @Test
+    fun `enabled false blocks uploads and re-enabling while dataCollectionEnabled is false flushes pending batches`() {
+        val uploaded = mutableListOf<String>()
+        val analytics = newAnalyticsWithPipeline(
+            dataCollectionEnabledByDefault = true,
+            requestFactory = capturingRequestFactory(uploaded),
+        )
+
+        analytics.track("pending-before-disable")
+        analytics.enabled = false
+        analytics.dataCollectionEnabled = false
+        analytics.track("dropped-while-disabled")
+        analytics.flush()
+        assertTrue(uploaded.isEmpty())
+
+        analytics.enabled = true
+        analytics.track("dropped-while-collection-off")
+        analytics.flush()
+
+        assertEquals(1, uploaded.size)
+        val batch = Json.parseToJsonElement(uploaded.single()).jsonObject["batch"]!!.jsonArray
+        assertEquals(
+            listOf("pending-before-disable"),
+            batch.map { it.jsonObject["event"]!!.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun `persisted dataCollectionEnabled overrides default across true false true restarts`() {
+        val first = newAnalytics(dataCollectionEnabledByDefault = false)
+        assertFalse(first.dataCollectionEnabled)
+        first.dataCollectionEnabled = true
+
+        val second = newAnalytics(dataCollectionEnabledByDefault = false)
+        assertTrue(second.dataCollectionEnabled)
+        second.dataCollectionEnabled = false
+
+        val third = newAnalytics(dataCollectionEnabledByDefault = true)
+        assertFalse(third.dataCollectionEnabled)
+        third.dataCollectionEnabled = true
+
+        val fourth = newAnalytics(dataCollectionEnabledByDefault = false)
+        assertTrue(fourth.dataCollectionEnabled)
+    }
+
+    private companion object {
+        const val WRITE_KEY = "data-collection-tests"
+    }
+}
