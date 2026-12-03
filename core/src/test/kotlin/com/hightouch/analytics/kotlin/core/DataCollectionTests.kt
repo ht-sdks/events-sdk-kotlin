@@ -2,6 +2,11 @@
 
 package com.hightouch.analytics.kotlin.core
 
+import com.hightouch.analytics.kotlin.core.platform.DestinationPlugin
+import com.hightouch.analytics.kotlin.core.platform.EventPlugin
+import com.hightouch.analytics.kotlin.core.platform.Plugin
+import com.hightouch.analytics.kotlin.core.platform.plugins.SegmentDestination
+import com.hightouch.analytics.kotlin.core.platform.plugins.StartupQueue
 import com.hightouch.analytics.kotlin.core.platform.plugins.UserInfoPlugin
 import com.hightouch.analytics.kotlin.core.utils.TestRunPlugin
 import com.hightouch.analytics.kotlin.core.utils.clearPersistentStorage
@@ -12,13 +17,17 @@ import io.mockk.mockk
 import io.mockk.unmockkStatic
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -571,6 +580,411 @@ class DataCollectionTests {
         val fourth = newAnalytics(dataCollectionEnabledByDefault = false)
         assertTrue(fourth.dataCollectionEnabled)
     }
+
+    @Test
+    fun `public track and process drop deletion-shaped events while collection is off`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val deletionProps = buildJsonObject { put("provider_event_type", "deleted") }
+
+        analytics.track("CEP Push Token Events", deletionProps)
+        analytics.process(TrackEvent(event = "CEP Push Token Events", properties = deletionProps))
+
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `trackBypassingDataCollection delivers while collection is off and sets cloud-mode integrations`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val props = buildJsonObject { put("provider_event_type", "deleted") }
+
+        analytics.track("dropped")
+        analytics.trackBypassingDataCollection("CEP Push Token Events", props)
+
+        val delivered = processedEvents.single() as TrackEvent
+        assertEquals("CEP Push Token Events", delivered.event)
+        assertEquals("deleted", delivered.properties["provider_event_type"]?.jsonPrimitive?.content)
+        assertEquals("false", delivered.integrations[BaseEvent.ALL_INTEGRATIONS_KEY]?.jsonPrimitive?.content)
+        assertEquals("true", delivered.integrations["Segment.io"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `the kill switch still drops trackBypassingDataCollection`() {
+        val analytics = newAnalytics()
+
+        analytics.enabled = false
+        analytics.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `a bypass event held at startup is delivered, preserves timestamp and messageId, and flushes`() =
+        runTest(testDispatcher) {
+            val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+            var flushCount = 0
+            analytics.add(object : com.hightouch.analytics.kotlin.core.platform.EventPlugin {
+                override val type = com.hightouch.analytics.kotlin.core.platform.Plugin.Type.Utility
+                override lateinit var analytics: Analytics
+                override fun flush() {
+                    flushCount++
+                }
+            })
+            analytics.pauseEventProcessing()
+
+            analytics.trackBypassingDataCollection(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "deleted") },
+            )
+            val startupQueue = analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.StartupQueue::class)!!
+            val queuedField = startupQueue.javaClass.getDeclaredField("queuedEvents").apply { isAccessible = true }
+            val queuedEvent = (queuedField.get(startupQueue) as java.util.ArrayDeque<*>).single() as BaseEvent
+            val originalTimestamp = queuedEvent.timestamp
+            val originalMessageId = queuedEvent.messageId
+
+            analytics.resumeEventProcessing()
+
+            val delivered = processedEvents.single() as TrackEvent
+            assertEquals("CEP Push Token Events", delivered.event)
+            assertEquals(originalTimestamp, delivered.timestamp)
+            assertEquals(originalMessageId, delivered.messageId)
+            assertEquals(1, flushCount)
+        }
+
+    @Test
+    fun `mix of ordinary and bypass events queued before startup with opt-out replays only bypass and flushes`() =
+        runTest(testDispatcher) {
+            val analytics = newAnalytics(dataCollectionEnabledByDefault = true)
+            var flushCount = 0
+            analytics.add(object : EventPlugin {
+                override val type = Plugin.Type.Utility
+                override lateinit var analytics: Analytics
+                override fun flush() {
+                    flushCount++
+                }
+            })
+            analytics.pauseEventProcessing()
+
+            analytics.track("ordinary-1")
+            analytics.identify("u-queued")
+            analytics.trackBypassingDataCollection(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "deleted") },
+            )
+            analytics.track("ordinary-2")
+            analytics.dataCollectionEnabled = false
+
+            assertTrue(processedEvents.isEmpty())
+            assertEquals(0, flushCount)
+
+            analytics.resumeEventProcessing()
+
+            val delivered = processedEvents.single() as TrackEvent
+            assertEquals("CEP Push Token Events", delivered.event)
+            assertEquals("deleted", delivered.properties["provider_event_type"]?.jsonPrimitive?.content)
+            assertEquals("u-queued", analytics.userId())
+            assertEquals(1, flushCount)
+        }
+
+    @Test
+    fun `bypass event wire JSON omits bypassDataCollection and preserves bypass across Before and Enrichment copy`() {
+        val uploaded = mutableListOf<String>()
+        val analytics = newAnalyticsWithPipeline(
+            dataCollectionEnabledByDefault = false,
+            requestFactory = capturingRequestFactory(uploaded),
+        )
+        val thirdPartyReceived = mutableListOf<TrackEvent>()
+        analytics.add(object : DestinationPlugin() {
+            override val key: String = "ThirdParty"
+            override fun isDestinationEnabled(event: BaseEvent?): Boolean = true
+            override fun track(payload: TrackEvent): BaseEvent {
+                thirdPartyReceived.add(payload)
+                return payload
+            }
+        })
+        analytics.add(object : Plugin {
+            override val type = Plugin.Type.Before
+            override lateinit var analytics: Analytics
+            override fun execute(event: BaseEvent): BaseEvent {
+                if (event is TrackEvent) {
+                    val cloned = event.copy<TrackEvent>()
+                    cloned.properties = buildJsonObject {
+                        cloned.properties.forEach { (k, v) -> put(k, v) }
+                        put("before_copied", true)
+                    }
+                    return cloned
+                }
+                return event
+            }
+        })
+        analytics.add(object : Plugin {
+            override val type = Plugin.Type.Enrichment
+            override lateinit var analytics: Analytics
+            override fun execute(event: BaseEvent): BaseEvent {
+                if (event is TrackEvent) {
+                    val cloned = event.copy<TrackEvent>()
+                    cloned.properties = buildJsonObject {
+                        cloned.properties.forEach { (k, v) -> put(k, v) }
+                        put("enrichment_copied", true)
+                    }
+                    return cloned
+                }
+                return event
+            }
+        })
+
+        analytics.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+
+        assertTrue(thirdPartyReceived.isEmpty())
+        assertEquals(1, uploaded.size)
+        val rawBody = uploaded.single()
+        assertFalse(rawBody.contains("bypassDataCollection"))
+        val eventJson = Json.parseToJsonElement(rawBody).jsonObject["batch"]!!.jsonArray.single().jsonObject
+        assertFalse(eventJson.containsKey("bypassDataCollection"))
+        assertEquals("CEP Push Token Events", eventJson["event"]!!.jsonPrimitive.content)
+        assertEquals("deleted", eventJson["properties"]!!.jsonObject["provider_event_type"]!!.jsonPrimitive.content)
+        assertEquals("true", eventJson["properties"]!!.jsonObject["before_copied"]!!.jsonPrimitive.content)
+        assertEquals("true", eventJson["properties"]!!.jsonObject["enrichment_copied"]!!.jsonPrimitive.content)
+        assertEquals("false", eventJson["integrations"]!!.jsonObject[BaseEvent.ALL_INTEGRATIONS_KEY]!!.jsonPrimitive.content)
+        assertEquals("true", eventJson["integrations"]!!.jsonObject["Segment.io"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `bypass event skips third-party DestinationPlugin even when opted in or toggling on in flight, while normal events reach both`() =
+        runTest {
+            val stdDispatcher = StandardTestDispatcher(testScheduler)
+            val stdScope = TestScope(stdDispatcher)
+            val configuration = Configuration(
+                writeKey = WRITE_KEY,
+                application = "Test",
+                autoAddSegmentDestination = true,
+                flushAt = 20,
+                flushInterval = 0,
+                requestFactory = capturingRequestFactory(mutableListOf()),
+                dataCollectionEnabledByDefault = true,
+            )
+            val analytics = testAnalytics(configuration, stdScope, stdDispatcher)
+            stdScope.advanceUntilIdle()
+
+            val thirdPartyReceived = mutableListOf<TrackEvent>()
+            val thirdParty = object : DestinationPlugin() {
+                override val key: String = "ThirdParty"
+                override fun isDestinationEnabled(event: BaseEvent?): Boolean = true
+                override fun track(payload: TrackEvent): BaseEvent {
+                    thirdPartyReceived.add(payload)
+                    return payload
+                }
+            }
+            analytics.add(thirdParty)
+
+            val segmentReceived = mutableListOf<TrackEvent>()
+            val segmentDestination = analytics.find(SegmentDestination::class)!!
+            segmentDestination.add(object : Plugin {
+                override val type = Plugin.Type.Before
+                override lateinit var analytics: Analytics
+                override fun execute(event: BaseEvent): BaseEvent {
+                    if (event is TrackEvent) segmentReceived.add(event)
+                    return event
+                }
+            })
+
+            // 1. Bypass while opted in must still be blocked from third-party destinations.
+            analytics.trackBypassingDataCollection(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "deleted") },
+            )
+            // 2. Normal event while opted in must reach both SegmentDestination and third-party.
+            analytics.track("normal-event")
+            stdScope.advanceUntilIdle()
+
+            assertEquals(listOf("normal-event"), thirdPartyReceived.map { it.event })
+            assertEquals(listOf("CEP Push Token Events", "normal-event"), segmentReceived.map { it.event })
+
+            // 3. Race: wipeData sets collection=false, enqueues bypass, then collection flips true before dispatch runs.
+            thirdPartyReceived.clear()
+            segmentReceived.clear()
+            analytics.dataCollectionEnabled = false
+            analytics.trackBypassingDataCollection(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "deleted") },
+            )
+            analytics.dataCollectionEnabled = true
+            stdScope.advanceUntilIdle()
+
+            assertTrue(thirdPartyReceived.isEmpty())
+            assertEquals(listOf("CEP Push Token Events"), segmentReceived.map { it.event })
+        }
+
+    @Test
+    fun `steady-state trackBypassingDataCollection flushes after async dispatch without stranding in tmp`() =
+        runTest {
+            val stdDispatcher = StandardTestDispatcher(testScheduler)
+            val stdScope = TestScope(stdDispatcher)
+            val uploaded = mutableListOf<String>()
+            val configuration = Configuration(
+                writeKey = WRITE_KEY,
+                application = "Test",
+                autoAddSegmentDestination = true,
+                flushAt = 20,
+                flushInterval = 0,
+                requestFactory = capturingRequestFactory(uploaded),
+                dataCollectionEnabledByDefault = true,
+            )
+            val analytics = testAnalytics(configuration, stdScope, stdDispatcher)
+            stdScope.advanceUntilIdle()
+
+            // Mirrors HightouchPush.wipeData(): disable, track bypass, and immediately flush before dispatch runs.
+            analytics.dataCollectionEnabled = false
+            analytics.trackBypassingDataCollection(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "deleted") },
+            )
+            analytics.flush()
+            stdScope.advanceUntilIdle()
+
+            assertEquals(1, uploaded.size)
+            val eventJson = Json.parseToJsonElement(uploaded.single()).jsonObject["batch"]!!.jsonArray.single().jsonObject
+            assertEquals("deleted", eventJson["properties"]!!.jsonObject["provider_event_type"]!!.jsonPrimitive.content)
+            assertTrue(analytics.pendingUploads().isEmpty())
+        }
+
+    @Test
+    fun `offline and HTTP 500 failures on deleted batch retry and upload after restart while collection stays off`() {
+        // Case 1: HTTP 500 failure followed by restart with collection still off.
+        val serverAttempts = AtomicInteger(0)
+        val serverUploaded = mutableListOf<String>()
+        val failing500Factory = capturingRequestFactory(serverUploaded) {
+            serverAttempts.incrementAndGet()
+            500
+        }
+        val first500 = newAnalyticsWithPipeline(
+            dataCollectionEnabledByDefault = false,
+            requestFactory = failing500Factory,
+        )
+        first500.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+        assertEquals(1, serverAttempts.get())
+        assertTrue(serverUploaded.isEmpty())
+        assertEquals(1, first500.pendingUploads().size)
+        first500.storage.close()
+
+        val restarted500 = newAnalyticsWithPipeline(
+            dataCollectionEnabledByDefault = false,
+            requestFactory = capturingRequestFactory(serverUploaded) { 200 },
+        )
+        assertFalse(restarted500.dataCollectionEnabled)
+        restarted500.flush()
+        assertEquals(1, serverUploaded.size)
+        assertFalse(serverUploaded.single().contains("bypassDataCollection"))
+        val batch500 = Json.parseToJsonElement(serverUploaded.single()).jsonObject["batch"]!!.jsonArray
+        assertEquals("deleted", batch500.single().jsonObject["properties"]!!.jsonObject["provider_event_type"]!!.jsonPrimitive.content)
+        assertTrue(restarted500.pendingUploads().isEmpty())
+
+        // Case 2: Offline IOException followed by restart with collection still off.
+        clearPersistentStorage(WRITE_KEY)
+        val offlineFactory = object : RequestFactory() {
+            override fun upload(apiHost: String): HttpURLConnection {
+                throw IOException("offline")
+            }
+        }
+        val firstOffline = newAnalyticsWithPipeline(
+            dataCollectionEnabledByDefault = false,
+            requestFactory = offlineFactory,
+        )
+        firstOffline.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+        assertEquals(1, firstOffline.pendingUploads().size)
+        firstOffline.storage.close()
+
+        val offlineUploaded = mutableListOf<String>()
+        val restartedOffline = newAnalyticsWithPipeline(
+            dataCollectionEnabledByDefault = false,
+            requestFactory = capturingRequestFactory(offlineUploaded) { 200 },
+        )
+        restartedOffline.flush()
+        assertEquals(1, offlineUploaded.size)
+        val batchOffline = Json.parseToJsonElement(offlineUploaded.single()).jsonObject["batch"]!!.jsonArray
+        assertEquals("deleted", batchOffline.single().jsonObject["properties"]!!.jsonObject["provider_event_type"]!!.jsonPrimitive.content)
+        assertTrue(restartedOffline.pendingUploads().isEmpty())
+    }
+
+    @Test
+    fun `bypass event while collection is off reaches SegmentDestination but skips third-party DestinationPlugins`() {
+        val configuration = Configuration(
+            writeKey = WRITE_KEY,
+            application = "Test",
+            autoAddSegmentDestination = true,
+            dataCollectionEnabledByDefault = false,
+        )
+        val analytics = testAnalytics(configuration, testScope, testDispatcher)
+        val thirdPartyReceived = mutableListOf<TrackEvent>()
+        val thirdParty = object : com.hightouch.analytics.kotlin.core.platform.DestinationPlugin() {
+            override val key: String = "ThirdParty"
+            override fun isDestinationEnabled(event: BaseEvent?): Boolean = true
+            override fun track(payload: TrackEvent): BaseEvent {
+                thirdPartyReceived.add(payload)
+                return payload
+            }
+        }
+        analytics.add(thirdParty)
+
+        val segmentReceived = mutableListOf<TrackEvent>()
+        val segmentDestination = analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.SegmentDestination::class)!!
+        segmentDestination.add(object : com.hightouch.analytics.kotlin.core.platform.Plugin {
+            override val type = com.hightouch.analytics.kotlin.core.platform.Plugin.Type.Before
+            override lateinit var analytics: Analytics
+            override fun execute(event: BaseEvent): BaseEvent {
+                if (event is TrackEvent) segmentReceived.add(event)
+                return event
+            }
+        })
+
+        analytics.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+
+        assertTrue(thirdPartyReceived.isEmpty())
+        assertEquals(1, segmentReceived.size)
+        assertEquals("false", segmentReceived.single().integrations[BaseEvent.ALL_INTEGRATIONS_KEY]?.jsonPrimitive?.content)
+        assertEquals("true", segmentReceived.single().integrations["Segment.io"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `a deleted event left in tmp rolls over and uploads valid JSON after restart while collection stays off`() =
+        runTest(testDispatcher) {
+            val first = newAnalytics(dataCollectionEnabledByDefault = false)
+            first.storage.write(
+                Storage.Constants.Events,
+                """{"type":"track","event":"CEP Push Token Events","properties":{"provider_event_type":"deleted"},"integrations":{"All":false,"Segment.io":true}}""",
+            )
+            first.storage.close()
+
+            val uploaded = mutableListOf<String>()
+            val restarted = newAnalyticsWithPipeline(
+                dataCollectionEnabledByDefault = false,
+                requestFactory = capturingRequestFactory(uploaded),
+            )
+            restarted.flush()
+
+            assertEquals(1, uploaded.size)
+            assertFalse(uploaded.single().contains("bypassDataCollection"))
+            val eventJson = Json.parseToJsonElement(uploaded.single()).jsonObject["batch"]!!.jsonArray.single().jsonObject
+            assertEquals("deleted", eventJson["properties"]!!.jsonObject["provider_event_type"]!!.jsonPrimitive.content)
+            assertTrue(restarted.pendingUploads().isEmpty())
+
+            restarted.flush()
+            assertEquals(1, uploaded.size)
+        }
 
     private companion object {
         const val WRITE_KEY = "data-collection-tests"

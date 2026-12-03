@@ -53,10 +53,17 @@ class StartupQueue : Plugin, Subscriber {
             if (!started || queuedEvents.isEmpty()) return
             queuedEvents.toList().also { queuedEvents.clear() }
         }
+        var replayedBypassEvent = false
         for (event in pending) {
-            if (analytics.enabled && analytics.dataCollectionEnabled) {
+            if (analytics.enabled && (analytics.dataCollectionEnabled || event.bypassDataCollection)) {
                 analytics.timeline.process(event)
+                if (event.bypassDataCollection) {
+                    replayedBypassEvent = true
+                }
             }
+        }
+        if (replayedBypassEvent) {
+            analytics.flush()
         }
     }
 }

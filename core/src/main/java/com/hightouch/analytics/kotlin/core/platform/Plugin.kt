@@ -8,6 +8,7 @@ import com.hightouch.analytics.kotlin.core.IdentifyEvent
 import com.hightouch.analytics.kotlin.core.ScreenEvent
 import com.hightouch.analytics.kotlin.core.Settings
 import com.hightouch.analytics.kotlin.core.TrackEvent
+import com.hightouch.analytics.kotlin.core.platform.plugins.SegmentDestination
 import com.hightouch.analytics.kotlin.core.utilities.getBoolean
 import kotlin.reflect.KClass
 
@@ -131,6 +132,9 @@ abstract class DestinationPlugin : EventPlugin {
 
     // Special function for DestinationPlugin that manages its own timeline execution
     fun process(event: BaseEvent?): BaseEvent? {
+        if (isBlockedByDataCollection(event)) {
+            return null
+        }
         // Skip this destination if it is disabled via settings
         if (!isDestinationEnabled(event)) {
             return null
@@ -166,12 +170,19 @@ abstract class DestinationPlugin : EventPlugin {
     final override fun execute(event: BaseEvent): BaseEvent? = process(event)
 
     open fun isDestinationEnabled(event: BaseEvent?): Boolean {
+        if (isBlockedByDataCollection(event)) {
+            return false
+        }
         // if event payload has integration marked false then its disabled by customer
         val customerEnabled = event?.integrations?.getBoolean(key) ?: true // default to true when missing
 
         // Differs from swift, bcos kotlin can store `enabled` state. ref: https://git.io/J1bhJ
         return (enabled && customerEnabled)
     }
+
+    private fun isBlockedByDataCollection(event: BaseEvent?): Boolean =
+        event?.bypassDataCollection == true &&
+            this !is SegmentDestination
 }
 
 typealias EnrichmentClosure = (event: BaseEvent?) -> BaseEvent?

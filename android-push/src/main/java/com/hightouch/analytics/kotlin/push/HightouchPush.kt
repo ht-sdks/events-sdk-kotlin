@@ -295,7 +295,7 @@ object HightouchPush {
                 put("platform", "android")
             },
             enrichment = { event ->
-                event?.also { e -> capturedUserId?.let { e.userId = it } }
+                event?.also { e -> e.userId = capturedUserId.orEmpty() }
             },
         )
         if (analytics.enabled && analytics.dataCollectionEnabled) {
@@ -389,8 +389,59 @@ object HightouchPush {
                 },
             )
         }
+        clearLocalUser(analytics)
+    }
+
+    private fun clearLocalUser(analytics: Analytics) {
         _currentUserId = null
         analytics.reset()
+    }
+
+    /**
+     * Turn data collection off, ask Hightouch to delete this device's record, and log the user
+     * out locally. Use it when the user asks for their data to be removed; use
+     * [setDataCollectionEnabled] with `false` to only pause collection and keep the user.
+     *
+     * Fires `"CEP Push Token Events"` with `provider_event_type = "deleted"` (bypassing the data
+     * collection gate) when a device id or FCM token is available, then resets analytics state as
+     * [logout] does. Unlike [logout] it also runs when no user is identified.
+     *
+     * The device id and the stored FCM token are kept. To resume, call [setDataCollectionEnabled]
+     * with `true` and then [identify].
+     */
+    @JvmStatic
+    @Synchronized
+    fun wipeData() {
+        val analytics = analyticsOrError()
+        val prefs = _prefs ?: error("[HightouchPush] Call initialize() before wipeData().")
+        analytics.dataCollectionEnabled = false
+        // Capture identity before the reset below: it swaps in a new anonymousId immediately,
+        // while the event is attributed asynchronously.
+        val outgoingUserId = _currentUserId
+        val outgoingAnonymousId = analytics.anonymousId()
+        val token = prefs.token
+        val deviceId = cepDeviceId
+        if (analytics.enabled && (deviceId != null || token != null)) {
+            CepEventTracking.track(
+                name = CepEventTracking.PUSH_TOKEN_EVENTS,
+                properties = buildJsonObject {
+                    put("provider_event_type", CepEventTracking.TOKEN_DELETED)
+                    put("platform", "android")
+                    token?.let { put("token", it) }
+                    outgoingUserId?.let { put("userId", it) }
+                },
+                enrichment = { event ->
+                    event?.also {
+                        it.userId = outgoingUserId.orEmpty()
+                        it.anonymousId = outgoingAnonymousId
+                    }
+                },
+                bypassDataCollection = true,
+            )
+            analytics.flush()
+        }
+        clearLocalUser(analytics)
+        prefs.lastUploadedAtMillis = 0L
     }
 
     /**
@@ -414,7 +465,8 @@ object HightouchPush {
      *
      * Turning it on registers the FCM token again, for the current user if one is identified.
      *
-     * Turning it off does not remove the push registration Hightouch already holds for this device.
+     * Turning it off does not remove the push registration Hightouch already holds for this device;
+     * [wipeData] asks Hightouch to delete it.
      */
     @JvmStatic
     @Synchronized
