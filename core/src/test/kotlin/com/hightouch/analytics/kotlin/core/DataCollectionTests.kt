@@ -6,6 +6,8 @@ import com.hightouch.analytics.kotlin.core.utils.TestRunPlugin
 import com.hightouch.analytics.kotlin.core.utils.clearPersistentStorage
 import com.hightouch.analytics.kotlin.core.utils.mockHTTPClient
 import com.hightouch.analytics.kotlin.core.utils.testAnalytics
+import io.mockk.unmockkStatic
+import java.util.UUID
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -30,6 +32,7 @@ class DataCollectionTests {
 
     @BeforeEach
     fun setup() {
+        unmockkStatic(UUID::class)
         clearPersistentStorage(WRITE_KEY)
         mockHTTPClient()
         processedEvents.clear()
@@ -186,6 +189,62 @@ class DataCollectionTests {
             .execute(staleIdentify)
 
         assertEquals("user-2", analytics.userId())
+    }
+
+    @Test
+    fun `rapid identify calls preserve each event userId and keep latest userInfo`() = runTest(testDispatcher) {
+        val analytics = newAnalytics()
+        analytics.pauseEventProcessing()
+
+        analytics.identify("u1")
+        analytics.identify("u2")
+
+        assertEquals("u2", analytics.userId())
+
+        analytics.resumeEventProcessing()
+
+        val identifies = processedEvents.filterIsInstance<IdentifyEvent>()
+        assertEquals(listOf("u1", "u2"), identifies.map { it.userId })
+        assertEquals("u2", analytics.userId())
+    }
+
+    @Test
+    fun `identify followed by reset preserves the outgoing identify event and keeps userInfo reset`() = runTest(testDispatcher) {
+        val analytics = newAnalytics()
+        val anonBeforeReset = analytics.anonymousId()
+        analytics.pauseEventProcessing()
+
+        analytics.identify("u1")
+        analytics.reset()
+
+        assertEquals(null, analytics.userId())
+        assertTrue(analytics.anonymousId() != anonBeforeReset)
+
+        analytics.resumeEventProcessing()
+
+        val identify = processedEvents.filterIsInstance<IdentifyEvent>().single()
+        assertEquals("u1", identify.userId)
+        assertEquals(anonBeforeReset, identify.anonymousId)
+        assertEquals(null, analytics.userId())
+    }
+
+    @Test
+    fun `identify with traits updates userInfo synchronously when consent is on and off`() {
+        val analytics = newAnalytics()
+        analytics.identify("u1")
+
+        val onTraits = buildJsonObject { put("tier", "gold") }
+        analytics.identify(onTraits)
+        assertEquals("gold", analytics.traits()?.get("tier")?.jsonPrimitive?.content)
+        val onEvent = processedEvents.filterIsInstance<IdentifyEvent>().last()
+        assertEquals("u1", onEvent.userId)
+        assertEquals("gold", onEvent.traits["tier"]?.jsonPrimitive?.content)
+
+        analytics.dataCollectionEnabled = false
+        val offTraits = buildJsonObject { put("tier", "platinum") }
+        analytics.identify(offTraits)
+        assertEquals("platinum", analytics.traits()?.get("tier")?.jsonPrimitive?.content)
+        assertEquals(2, processedEvents.filterIsInstance<IdentifyEvent>().size)
     }
 
     private companion object {

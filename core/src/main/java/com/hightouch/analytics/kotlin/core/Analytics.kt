@@ -53,6 +53,8 @@ open class Analytics protected constructor(
     @Volatile
     internal var userInfo: UserInfo = UserInfo.defaultState(storage)
 
+    private val userInfoLock = Any()
+
     private val dataCollectionPersistMutex = Mutex()
 
     var enabled = true
@@ -255,13 +257,11 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(userId: String, traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
+        synchronized(userInfoLock) {
+            userInfo = userInfo.copy(userId = userId, traits = traits)
+        }
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.SetUserIdAndTraitsAction(userId, traits), UserInfo::class)
-        }
-        if (!dataCollectionEnabled) {
-            // The identify event is dropped below, so UserInfoPlugin never applies it. Without
-            // this, userId() and later events would keep the previous user.
-            userInfo = userInfo.copy(userId = userId, traits = traits)
         }
         val event = IdentifyEvent(userId = userId, traits = traits)
         process(event, enrichment)
@@ -334,12 +334,11 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
+        synchronized(userInfoLock) {
+            userInfo = userInfo.copy(traits = traits)
+        }
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.SetTraitsAction(traits), UserInfo::class)
-        }
-        if (!dataCollectionEnabled) {
-            // See identify(userId, traits).
-            userInfo = userInfo.copy(traits = traits)
         }
         val event = IdentifyEvent(
             userId = "", // using "" for userId, which will get filled down the pipe
@@ -630,7 +629,9 @@ open class Analytics protected constructor(
      */
     fun reset() {
         val newAnonymousId = UUID.randomUUID().toString()
-        userInfo = UserInfo(newAnonymousId, null, null)
+        synchronized(userInfoLock) {
+            userInfo = UserInfo(newAnonymousId, null, null)
+        }
 
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.ResetAction(newAnonymousId), UserInfo::class)
