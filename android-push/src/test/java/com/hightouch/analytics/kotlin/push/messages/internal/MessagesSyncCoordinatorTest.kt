@@ -43,6 +43,9 @@ class MessagesSyncCoordinatorTest {
     private val changes = Collections.synchronizedList(ArrayList<HightouchMessagesChange>())
     private var dismissed: Set<String> = emptySet()
 
+    /** What each reconcile passed as `returnedIds`. */
+    private val returnedIdsSeen = Collections.synchronizedList(ArrayList<Set<String>?>())
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -73,7 +76,10 @@ class MessagesSyncCoordinatorTest {
             preferences = preferences,
             ownerProvider = ownerProvider,
             deviceTokenProvider = deviceToken,
-            dismissedIds = { dismissed },
+            suppressedIds = { _, returnedIds ->
+                returnedIdsSeen.add(returnedIds)
+                dismissed
+            },
             onChange = { changes.add(it) },
             dispatcher = Dispatchers.IO,
             // Completions run on the worker; no main-looper hop needed here.
@@ -399,6 +405,45 @@ class MessagesSyncCoordinatorTest {
         coordinator.syncAndWait()
 
         assertEquals(listOf("m2"), store.ids(owner))
+    }
+
+    @Test
+    fun `a complete sync that stamps the cooldown passes the response ids for pruning`() {
+        val owner = MessageOwner(MessageOwner.Kind.USER_ID, "alice")
+        val coordinator = coordinator(ownerProvider = { owner })
+        transport.enqueueIds("m1", "m2")
+
+        coordinator.syncAndWait(updatesCooldown = true)
+
+        assertEquals(listOf<Set<String>?>(setOf("m1", "m2")), returnedIdsSeen)
+    }
+
+    @Test
+    fun `a sync that does not stamp the cooldown prunes nothing`() {
+        val owner = MessageOwner(MessageOwner.Kind.USER_ID, "alice")
+        val coordinator = coordinator(ownerProvider = { owner })
+        transport.enqueueIds()
+
+        coordinator.syncAndWait(updatesCooldown = false)
+
+        assertEquals("an early, empty identity-change response must not prune", listOf<Set<String>?>(null), returnedIdsSeen)
+    }
+
+    @Test
+    fun `a response with a malformed entry prunes nothing`() {
+        val owner = MessageOwner(MessageOwner.Kind.USER_ID, "alice")
+        val coordinator = coordinator(ownerProvider = { owner })
+        val body = buildJsonObject {
+            put("messages", buildJsonArray {
+                add(buildJsonObject { put("messageId", "m1") })
+                add(buildJsonObject { put("notAnId", "oops") })
+            })
+        }.toString().toByteArray()
+        transport.enqueue(200, body)
+
+        assertTrue(coordinator.syncAndWait().isSuccess)
+
+        assertEquals("the malformed entry may be the consumed one", listOf<Set<String>?>(null), returnedIdsSeen)
     }
 
     @Test
