@@ -202,9 +202,8 @@ open class Analytics protected constructor(
 
     /**
      * Track an internal SDK event even when [dataCollectionEnabled] is `false`. Still respects the
-     * [enabled] kill switch. While [dataCollectionEnabled] is `false`, device-mode delivery is
-     * restricted to [SegmentDestination] and `integrations` disables cloud-mode forwarding to
-     * third-party destinations.
+     * [enabled] kill switch. Device-mode delivery is always restricted to [SegmentDestination] and
+     * `integrations` disables cloud-mode forwarding to third-party destinations.
      */
     @InternalHightouchApi
     @JvmOverloads
@@ -590,7 +589,10 @@ open class Analytics protected constructor(
         analyticsScope.launch(analyticsDispatcher) {
             event.applyBaseEventData(store)
             log("processing event on ${Thread.currentThread().name}")
-            timeline.process(event)
+            val processed = timeline.process(event)
+            if (bypassDataCollection && processed != null) {
+                flush()
+            }
         }
     }
 

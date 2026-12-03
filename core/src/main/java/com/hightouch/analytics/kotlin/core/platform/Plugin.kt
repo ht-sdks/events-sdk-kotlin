@@ -5,7 +5,6 @@ import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.BaseEvent
 import com.hightouch.analytics.kotlin.core.GroupEvent
 import com.hightouch.analytics.kotlin.core.IdentifyEvent
-import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.core.ScreenEvent
 import com.hightouch.analytics.kotlin.core.Settings
 import com.hightouch.analytics.kotlin.core.TrackEvent
@@ -181,10 +180,8 @@ abstract class DestinationPlugin : EventPlugin {
         return (enabled && customerEnabled)
     }
 
-    @OptIn(InternalHightouchApi::class)
     private fun isBlockedByDataCollection(event: BaseEvent?): Boolean =
         event?.bypassDataCollection == true &&
-            !analytics.dataCollectionEnabled &&
             this !is SegmentDestination
 }
 

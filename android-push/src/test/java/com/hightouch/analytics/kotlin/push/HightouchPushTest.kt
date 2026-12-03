@@ -765,6 +765,60 @@ class HightouchPushTest {
     }
 
     @Test
+    fun `wipeData sends the deleted event when only token is available and device id is unavailable`() {
+        val file = File(context.noBackupFilesDir, DeviceIdStore.FILE_NAME)
+        assertTrue(file.mkdir())
+        try {
+            HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+            assertNull(HightouchPush.cepDeviceId)
+            HightouchPush.register("fcm-token-only")
+            val deletedEvents = captureDeletedEvents()
+
+            HightouchPush.wipeData()
+
+            val deleted = deletedEvents.single() as TrackEvent
+            assertEquals("deleted", providerEventType(deleted))
+            assertEquals("fcm-token-only", deleted.properties["token"]?.jsonPrimitive?.content)
+            assertFalse(deleted.properties.containsKey("device_id"))
+            assertFalse(HightouchPush.isDataCollectionEnabled)
+            verify(exactly = 1) { analytics.reset() }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `wipeData disables data collection before emitting deleted and emits again after opt-in and token rotation`() {
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-token-1")
+        HightouchPush.identify("user-1")
+        val observedEnabledAtTrack = mutableListOf<Boolean>()
+        val deletedTokens = mutableListOf<String?>()
+        every { analytics.trackBypassingDataCollection("CEP Push Token Events", any(), any()) } answers {
+            observedEnabledAtTrack.add(analytics.dataCollectionEnabled)
+            val props = secondArg<JsonObject>()
+            if (props["provider_event_type"]?.jsonPrimitive?.content == "deleted") {
+                deletedTokens.add(props["token"]?.jsonPrimitive?.content)
+            }
+        }
+
+        HightouchPush.wipeData()
+        assertEquals(listOf(false), observedEnabledAtTrack)
+        assertEquals(listOf("fcm-token-1"), deletedTokens)
+        assertNull(HightouchPush.userId)
+        assertFalse(HightouchPush.isDataCollectionEnabled)
+        assertEquals(0L, PushPreferences(context).lastUploadedAtMillis)
+
+        HightouchPush.setDataCollectionEnabled(true)
+        HightouchPush.register("fcm-token-2")
+        HightouchPush.wipeData()
+
+        assertEquals(listOf(false, false), observedEnabledAtTrack)
+        assertEquals(listOf("fcm-token-1", "fcm-token-2"), deletedTokens)
+        assertFalse(HightouchPush.isDataCollectionEnabled)
+    }
+
+    @Test
     fun `wipeData can be called repeatedly and after collection is turned back on`() {
         HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
         HightouchPush.register("fcm-token-xyz")
