@@ -179,7 +179,7 @@ class HightouchMessagesActionsTest {
 
     @Test
     fun `trackConsumed emits consumed on the in-app channel`() {
-        initializePush()
+        initializeBoth(contextMessage("msg-1"))
         HightouchMessages.trackConsumed("msg-1")
 
         val props = engagementEvents().last()
