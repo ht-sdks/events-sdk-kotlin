@@ -16,7 +16,6 @@ import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.android.Analytics as AndroidAnalytics
 import com.hightouch.analytics.kotlin.core.Analytics
-import com.hightouch.analytics.kotlin.core.DeviceDeletionRequest
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.core.emptyJsonObject
 import com.hightouch.analytics.kotlin.core.platform.EnrichmentClosure
@@ -403,10 +402,9 @@ object HightouchPush {
      * out locally. Use it when the user asks for their data to be removed; use
      * [setDataCollectionEnabled] with `false` to only pause collection and keep the user.
      *
-     * Fires `"CEP Push Token Events"` with `provider_event_type = "deleted"`, the one event sent
-     * while collection is off, then resets analytics state as [logout] does. Unlike [logout] it
-     * also runs when no user is identified. The request is sent once: calling this again sends
-     * nothing until [setDataCollectionEnabled] has turned collection back on.
+     * Fires `"CEP Push Token Events"` with `provider_event_type = "deleted"` (bypassing the data
+     * collection gate) when a device id or FCM token is available, then resets analytics state as
+     * [logout] does. Unlike [logout] it also runs when no user is identified.
      *
      * The device id and the stored FCM token are kept. To resume, call [setDataCollectionEnabled]
      * with `true` and then [identify].
@@ -422,12 +420,12 @@ object HightouchPush {
         val outgoingUserId = _currentUserId
         val outgoingAnonymousId = analytics.anonymousId()
         val token = prefs.token
-        // A disabled Analytics drops every event, so the flag stays unset and a later call retries.
-        if (!prefs.deletionSent && analytics.enabled) {
+        val deviceId = cepDeviceId
+        if (analytics.enabled && (deviceId != null || token != null)) {
             CepEventTracking.track(
                 name = CepEventTracking.PUSH_TOKEN_EVENTS,
                 properties = buildJsonObject {
-                    put(DeviceDeletionRequest.EVENT_TYPE_PROPERTY, CepEventTracking.TOKEN_DELETED)
+                    put("provider_event_type", CepEventTracking.TOKEN_DELETED)
                     put("platform", "android")
                     token?.let { put("token", it) }
                     outgoingUserId?.let { put("userId", it) }
@@ -438,8 +436,8 @@ object HightouchPush {
                         it.anonymousId = outgoingAnonymousId
                     }
                 },
+                bypassDataCollection = true,
             )
-            prefs.deletionSent = true
             analytics.flush()
         }
         clearLocalUser(analytics)
@@ -477,7 +475,6 @@ object HightouchPush {
         val wasEnabled = analytics.dataCollectionEnabled
         analytics.dataCollectionEnabled = enabled
         if (!enabled || wasEnabled) return
-        _prefs?.deletionSent = false
         // Registrations, identifies and logouts made while off were dropped, so send the current
         // state rather than waiting for the heartbeat.
         _prefs?.token?.let { token ->

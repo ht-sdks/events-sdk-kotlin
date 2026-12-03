@@ -658,15 +658,16 @@ class HightouchPushTest {
         val trackedProperties = mutableListOf<JsonObject>()
         val enrichmentSlot = slot<EnrichmentClosure>()
         every {
-            analytics.track("CEP Push Token Events", capture(trackedProperties), capture(enrichmentSlot))
+            analytics.trackBypassingDataCollection("CEP Push Token Events", capture(trackedProperties), capture(enrichmentSlot))
         } returns Unit
 
         HightouchPush.wipeData()
 
         assertFalse(HightouchPush.isDataCollectionEnabled)
         verify(exactly = 1) { analytics.dataCollectionEnabled = false }
-        // The only event tracked, so no "disabled" event went out.
-        verify(exactly = 1) { analytics.track(any<String>(), any<JsonObject>(), any()) }
+        // No regular track() calls (no "disabled" event) — only the internal bypass call.
+        verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
+        verify(exactly = 1) { analytics.trackBypassingDataCollection(any(), any(), any()) }
         val deleted = trackedProperties.single()
         assertEquals("deleted", deleted["provider_event_type"]?.jsonPrimitive?.content)
         assertEquals("android", deleted["platform"]?.jsonPrimitive?.content)
@@ -709,7 +710,7 @@ class HightouchPushTest {
         val trackedProperties = mutableListOf<JsonObject>()
         val enrichmentSlot = slot<EnrichmentClosure>()
         every {
-            analytics.track("CEP Push Token Events", capture(trackedProperties), capture(enrichmentSlot))
+            analytics.trackBypassingDataCollection("CEP Push Token Events", capture(trackedProperties), capture(enrichmentSlot))
         } returns Unit
 
         HightouchPush.wipeData()
@@ -744,42 +745,37 @@ class HightouchPushTest {
     }
 
     @Test
-    fun `a second wipeData sends nothing more`() {
-        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
-        HightouchPush.register("fcm-token-xyz")
-        val deletedEvents = captureDeletedEvents()
+    fun `wipeData sends nothing when neither device id nor token is available`() {
+        val file = File(context.noBackupFilesDir, DeviceIdStore.FILE_NAME)
+        assertTrue(file.mkdir())
+        try {
+            HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+            assertNull(HightouchPush.cepDeviceId)
+            val deletedEvents = captureDeletedEvents()
 
-        HightouchPush.wipeData()
-        HightouchPush.wipeData()
+            HightouchPush.wipeData()
 
-        assertEquals(1, deletedEvents.size)
+            assertTrue(deletedEvents.isEmpty())
+            assertFalse(HightouchPush.isDataCollectionEnabled)
+            verify(exactly = 1) { analytics.reset() }
+            assertEquals(0L, PushPreferences(context).lastUploadedAtMillis)
+        } finally {
+            file.delete()
+        }
     }
 
     @Test
-    fun `wipeData after a restart in the same off period sends nothing more`() {
+    fun `wipeData can be called repeatedly and after collection is turned back on`() {
         HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
         HightouchPush.register("fcm-token-xyz")
         val deletedEvents = captureDeletedEvents()
 
         HightouchPush.wipeData()
-        HightouchPush.resetForTesting()
-        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
-        HightouchPush.wipeData()
-
-        assertEquals(1, deletedEvents.size)
-    }
-
-    @Test
-    fun `wipeData sends the deleted event again after collection was turned back on`() {
-        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
-        HightouchPush.register("fcm-token-xyz")
-        val deletedEvents = captureDeletedEvents()
-
         HightouchPush.wipeData()
         HightouchPush.setDataCollectionEnabled(true)
         HightouchPush.wipeData()
 
-        assertEquals(listOf("deleted", "deleted"), deletedEvents.map(::providerEventType))
+        assertEquals(listOf("deleted", "deleted", "deleted"), deletedEvents.map(::providerEventType))
     }
 
     @Test
@@ -846,7 +842,7 @@ class HightouchPushTest {
     /** Collects the "deleted" token events tracked from here on, as the events core builds from them. */
     private fun captureDeletedEvents(): List<BaseEvent> {
         val events = mutableListOf<BaseEvent>()
-        every { analytics.track("CEP Push Token Events", any<JsonObject>(), any()) } answers {
+        every { analytics.trackBypassingDataCollection("CEP Push Token Events", any(), any()) } answers {
             val event = TrackEvent(properties = secondArg(), event = firstArg())
             if (providerEventType(event) == "deleted") events.add(event)
         }

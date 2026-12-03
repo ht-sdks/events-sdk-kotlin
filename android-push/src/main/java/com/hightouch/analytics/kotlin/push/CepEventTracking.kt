@@ -1,6 +1,5 @@
 package com.hightouch.analytics.kotlin.push
 
-import com.hightouch.analytics.kotlin.core.DeviceDeletionRequest
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.core.platform.EnrichmentClosure
 import kotlinx.serialization.json.JsonObject
@@ -17,16 +16,14 @@ import kotlinx.serialization.json.put
 @OptIn(InternalHightouchApi::class)
 internal object CepEventTracking {
 
-    const val PUSH_TOKEN_EVENTS = DeviceDeletionRequest.EVENT_NAME
+    const val PUSH_TOKEN_EVENTS = "CEP Push Token Events"
     const val ENGAGEMENT_EVENTS = "CEP Engagement Events"
 
     // provider_event_type values: lowercase, single-verb. The category-vs-subtype split lives at
     // the track-event-name layer (PUSH_TOKEN_EVENTS), so these values don't repeat "Push Token".
     const val TOKEN_REGISTERED = "registered"
     const val TOKEN_DISABLED = "disabled"
-
-    /** Core lets this one type through while data collection is off, so it is defined there. */
-    const val TOKEN_DELETED = DeviceDeletionRequest.EVENT_TYPE
+    const val TOKEN_DELETED = "deleted"
 
     /** Canonical event type value sent on the wire. */
     const val PUSH_OPENED = "opened"
@@ -84,9 +81,15 @@ internal object CepEventTracking {
         messageContext: JsonObject? = null,
         enrichment: EnrichmentClosure? = null,
         channel: Channel = Channel.PUSH,
+        bypassDataCollection: Boolean = false,
     ) {
         val analytics = HightouchPush.cepAnalytics ?: return
-        analytics.track(name, mergedProperties(properties, messageContext, channel), enrichment)
+        val merged = mergedProperties(properties, messageContext, channel)
+        if (bypassDataCollection) {
+            analytics.trackBypassingDataCollection(name, merged, enrichment)
+        } else {
+            analytics.track(name, merged, enrichment)
+        }
     }
 
     private val EMPTY: JsonObject = JsonObject(emptyMap())

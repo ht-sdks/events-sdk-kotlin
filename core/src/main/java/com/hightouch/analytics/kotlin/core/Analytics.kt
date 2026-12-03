@@ -201,6 +201,23 @@ open class Analytics protected constructor(
     }
 
     /**
+     * Track an internal SDK event even when [dataCollectionEnabled] is `false`. Still respects the
+     * [enabled] kill switch. While [dataCollectionEnabled] is `false`, device-mode delivery is
+     * restricted to [SegmentDestination] and `integrations` disables cloud-mode forwarding to
+     * third-party destinations.
+     */
+    @InternalHightouchApi
+    @JvmOverloads
+    fun trackBypassingDataCollection(
+        name: String,
+        properties: JsonObject = emptyJsonObject,
+        enrichment: EnrichmentClosure? = null
+    ) {
+        val event = TrackEvent(event = name, properties = properties)
+        processInternal(event, enrichment, bypassDataCollection = true)
+    }
+
+    /**
      * The track method is how you record any actions your users perform. Each action is known by a
      * name, like 'Purchased a T-Shirt'. You can also record properties specific to those actions.
      * For example a 'Purchased a Shirt' event might have properties like revenue or size.
@@ -555,10 +572,18 @@ open class Analytics protected constructor(
     }
 
     fun process(event: BaseEvent, enrichment: EnrichmentClosure? = null) {
-        if (!enabled) return
-        // While data collection is off, only the request to delete this device's record passes.
-        if (!dataCollectionEnabled && !DeviceDeletionRequest.matches(event)) return
+        processInternal(event, enrichment, bypassDataCollection = false)
+    }
 
+    private fun processInternal(
+        event: BaseEvent,
+        enrichment: EnrichmentClosure? = null,
+        bypassDataCollection: Boolean = false
+    ) {
+        if (!enabled) return
+        if (!dataCollectionEnabled && !bypassDataCollection) return
+
+        event.bypassDataCollection = bypassDataCollection
         event.applyBaseData(enrichment)
 
         log("applying base attributes on ${Thread.currentThread().name}")

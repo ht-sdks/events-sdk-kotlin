@@ -572,75 +572,132 @@ class DataCollectionTests {
         assertTrue(fourth.dataCollectionEnabled)
     }
 
-    private fun Analytics.trackTokenEvent(type: String) {
-        track(
-            DeviceDeletionRequest.EVENT_NAME,
-            buildJsonObject { put(DeviceDeletionRequest.EVENT_TYPE_PROPERTY, type) },
-        )
-    }
-
-    private fun processedTokenEventTypes(): List<String?> =
-        processedEvents.filterIsInstance<TrackEvent>().map {
-            it.properties[DeviceDeletionRequest.EVENT_TYPE_PROPERTY]?.jsonPrimitive?.content
-        }
-
     @Test
-    fun `a device deletion request is the only event delivered while collection is off`() {
+    fun `public track and process drop deletion-shaped events while collection is off`() {
         val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val deletionProps = buildJsonObject { put("provider_event_type", "deleted") }
 
-        analytics.trackTokenEvent("registered")
-        analytics.trackTokenEvent("disabled")
-        analytics.track("deleted")
-        analytics.trackTokenEvent(DeviceDeletionRequest.EVENT_TYPE)
-
-        assertEquals(listOf<String?>("deleted"), processedTokenEventTypes())
-        assertEquals(1, processedEvents.size)
-    }
-
-    @Test
-    fun `the kill switch still drops a device deletion request`() {
-        val analytics = newAnalytics()
-
-        analytics.enabled = false
-        analytics.trackTokenEvent(DeviceDeletionRequest.EVENT_TYPE)
+        analytics.track("CEP Push Token Events", deletionProps)
+        analytics.process(TrackEvent(event = "CEP Push Token Events", properties = deletionProps))
 
         assertTrue(processedEvents.isEmpty())
     }
 
     @Test
-    fun `a device deletion request held at startup is delivered with collection off`() =
+    fun `trackBypassingDataCollection delivers while collection is off and sets cloud-mode integrations`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        val props = buildJsonObject { put("provider_event_type", "deleted") }
+
+        analytics.track("dropped")
+        analytics.trackBypassingDataCollection("CEP Push Token Events", props)
+
+        val delivered = processedEvents.single() as TrackEvent
+        assertEquals("CEP Push Token Events", delivered.event)
+        assertEquals("deleted", delivered.properties["provider_event_type"]?.jsonPrimitive?.content)
+        assertEquals("false", delivered.integrations[BaseEvent.ALL_INTEGRATIONS_KEY]?.jsonPrimitive?.content)
+        assertEquals("true", delivered.integrations["Segment.io"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `the kill switch still drops trackBypassingDataCollection`() {
+        val analytics = newAnalytics()
+
+        analytics.enabled = false
+        analytics.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+
+        assertTrue(processedEvents.isEmpty())
+    }
+
+    @Test
+    fun `a bypass event held at startup is delivered, preserves timestamp and messageId, and flushes`() =
         runTest(testDispatcher) {
             val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+            var flushCount = 0
+            analytics.add(object : com.hightouch.analytics.kotlin.core.platform.EventPlugin {
+                override val type = com.hightouch.analytics.kotlin.core.platform.Plugin.Type.Utility
+                override lateinit var analytics: Analytics
+                override fun flush() {
+                    flushCount++
+                }
+            })
             analytics.pauseEventProcessing()
 
-            analytics.trackTokenEvent(DeviceDeletionRequest.EVENT_TYPE)
+            analytics.trackBypassingDataCollection(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "deleted") },
+            )
+            val startupQueue = analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.StartupQueue::class)!!
+            val queuedField = startupQueue.javaClass.getDeclaredField("queuedEvents").apply { isAccessible = true }
+            val queuedEvent = (queuedField.get(startupQueue) as java.util.ArrayDeque<*>).single() as BaseEvent
+            val originalTimestamp = queuedEvent.timestamp
+            val originalMessageId = queuedEvent.messageId
+
             analytics.resumeEventProcessing()
 
-            assertEquals(listOf<String?>("deleted"), processedTokenEventTypes())
+            val delivered = processedEvents.single() as TrackEvent
+            assertEquals("CEP Push Token Events", delivered.event)
+            assertEquals(originalTimestamp, delivered.timestamp)
+            assertEquals(originalMessageId, delivered.messageId)
+            assertEquals(1, flushCount)
         }
 
     @Test
-    fun `startup replay preserves original timestamp and messageId`() =
+    fun `an ordinary event held at startup is dropped when collection goes off before startup finishes`() =
         runTest(testDispatcher) {
-            val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+            val analytics = newAnalytics()
             analytics.pauseEventProcessing()
 
-            val event = TrackEvent(
-                event = DeviceDeletionRequest.EVENT_NAME,
-                properties = buildJsonObject {
-                    put(DeviceDeletionRequest.EVENT_TYPE_PROPERTY, DeviceDeletionRequest.EVENT_TYPE)
-                },
-            )
-
-            analytics.process(event)
-            val originalTimestamp = event.timestamp
-            val originalMessageId = event.messageId
+            analytics.track("held at startup")
+            analytics.dataCollectionEnabled = false
             analytics.resumeEventProcessing()
 
-            val delivered = processedEvents.single()
-            assertEquals(originalTimestamp, delivered.timestamp)
-            assertEquals(originalMessageId, delivered.messageId)
+            assertTrue(processedEvents.isEmpty())
         }
+
+    @Test
+    fun `bypass event while collection is off reaches SegmentDestination but skips third-party DestinationPlugins`() {
+        val configuration = Configuration(
+            writeKey = WRITE_KEY,
+            application = "Test",
+            autoAddSegmentDestination = true,
+            dataCollectionEnabledByDefault = false,
+        )
+        val analytics = testAnalytics(configuration, testScope, testDispatcher)
+        val thirdPartyReceived = mutableListOf<TrackEvent>()
+        val thirdParty = object : com.hightouch.analytics.kotlin.core.platform.DestinationPlugin() {
+            override val key: String = "ThirdParty"
+            override fun isDestinationEnabled(event: BaseEvent?): Boolean = true
+            override fun track(payload: TrackEvent): BaseEvent {
+                thirdPartyReceived.add(payload)
+                return payload
+            }
+        }
+        analytics.add(thirdParty)
+
+        val segmentReceived = mutableListOf<TrackEvent>()
+        val segmentDestination = analytics.find(com.hightouch.analytics.kotlin.core.platform.plugins.SegmentDestination::class)!!
+        segmentDestination.add(object : com.hightouch.analytics.kotlin.core.platform.Plugin {
+            override val type = com.hightouch.analytics.kotlin.core.platform.Plugin.Type.Before
+            override lateinit var analytics: Analytics
+            override fun execute(event: BaseEvent): BaseEvent {
+                if (event is TrackEvent) segmentReceived.add(event)
+                return event
+            }
+        })
+
+        analytics.trackBypassingDataCollection(
+            "CEP Push Token Events",
+            buildJsonObject { put("provider_event_type", "deleted") },
+        )
+
+        assertTrue(thirdPartyReceived.isEmpty())
+        assertEquals(1, segmentReceived.size)
+        assertEquals("false", segmentReceived.single().integrations[BaseEvent.ALL_INTEGRATIONS_KEY]?.jsonPrimitive?.content)
+        assertEquals("true", segmentReceived.single().integrations["Segment.io"]?.jsonPrimitive?.content)
+    }
 
     @Test
     fun `a deleted event left in tmp rolls over after restart while collection stays off`() =
@@ -648,7 +705,7 @@ class DataCollectionTests {
             val first = newAnalytics(dataCollectionEnabledByDefault = false)
             first.storage.write(
                 Storage.Constants.Events,
-                """{"type":"track","event":"${DeviceDeletionRequest.EVENT_NAME}","properties":{"${DeviceDeletionRequest.EVENT_TYPE_PROPERTY}":"${DeviceDeletionRequest.EVENT_TYPE}"}}""",
+                """{"type":"track","event":"CEP Push Token Events","properties":{"provider_event_type":"deleted"}}""",
             )
             first.storage.close()
 
@@ -658,7 +715,7 @@ class DataCollectionTests {
             val uploads = restarted.pendingUploads()
             assertEquals(1, uploads.size)
             val contents = restarted.storage.readAsStream(uploads.single())!!.bufferedReader().use { it.readText() }
-            assertTrue(contents.contains(DeviceDeletionRequest.EVENT_TYPE))
+            assertTrue(contents.contains("deleted"))
         }
 
     private companion object {

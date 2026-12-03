@@ -113,8 +113,6 @@ device, and logs the user out locally (the same local reset as `logout`).
   `setDataCollectionEnabled(false)` when you only want to pause collection: it keeps the user
   and sends nothing.
 - To resume later, call `setDataCollectionEnabled(true)` and then `identify`.
-- The deletion request is sent once. Calling `wipeData()` again sends nothing until collection has
-  been turned back on.
 - The request is sent with the next upload. That can take up to about 30 seconds, or until the
   next launch if the app is closed first.
 - It does not delete events already delivered to your warehouse.
