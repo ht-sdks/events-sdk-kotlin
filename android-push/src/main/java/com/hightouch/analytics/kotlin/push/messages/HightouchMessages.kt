@@ -9,6 +9,7 @@ import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.reportInternalError
 import com.hightouch.analytics.kotlin.push.CepEventTracking
 import com.hightouch.analytics.kotlin.push.HightouchPush
+import com.hightouch.analytics.kotlin.push.messages.internal.MessageConsumptionLog
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageDismissalLog
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageOwner
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageStore
@@ -166,7 +167,7 @@ object HightouchMessages {
                 preferences = prefs,
                 ownerProvider = ::resolveOwner,
                 deviceTokenProvider = { HightouchPush.fcmToken },
-                dismissedIds = ::dismissedIds,
+                suppressedIds = ::suppressedIds,
                 onChange = ::notifyChange,
             )
         }
@@ -214,7 +215,8 @@ object HightouchMessages {
 
     /**
      * Returns cached messages matching [query] for the current user. Reading doesn't remove
-     * anything; a message stays until it's dismissed, expires or the server stops returning it.
+     * anything; a message stays until it's dismissed, consumed, deleted, expires or the server
+     * stops returning it.
      * Right after start-up this and the other synchronous reads wait for the store to open; use
      * [loadMessages] to avoid blocking the main thread.
      */
@@ -304,15 +306,16 @@ object HightouchMessages {
     // region Cache management
 
     /**
-     * Discards the current user's cached messages and forgets which were dismissed, so the next
-     * sync repopulates from the server. [completion] runs on the main thread with the number
-     * discarded.
+     * Discards the current user's cached messages and forgets which were dismissed or consumed, so
+     * the next sync repopulates from the server. [completion] runs on the main thread with the
+     * number discarded.
      */
     @JvmStatic
     @JvmOverloads
     fun clearCachedMessages(completion: ((Int) -> Unit)? = null) {
         val (store, owner) = currentStoreAndOwner() ?: return completeOnMain(completion, 0)
         dismissalLog()?.clear(owner)
+        consumptionLog()?.clear(owner)
         ioScope.launch {
             val removedIds = try {
                 store.deleteAll(owner)
@@ -399,6 +402,27 @@ object HightouchMessages {
 
     // endregion
 
+    // region Consumption
+
+    private fun consumptionLog(): MessageConsumptionLog? =
+        synchronized(stateLock) { preferences }?.let { MessageConsumptionLog(it) }
+
+    internal fun consumedIds(owner: MessageOwner): Set<String> =
+        consumptionLog()?.pendingIds(owner) ?: emptySet()
+
+    /**
+     * What a sync keeps out of the cache. Runs inside the store's write lock, so pruning and reading
+     * the consumption log are ordered with [trackConsumed]'s delete. [returnedIds] is null when the
+     * response can't show which consumptions the server has processed.
+     */
+    internal fun suppressedIds(owner: MessageOwner, returnedIds: Set<String>?): Set<String> {
+        val log = consumptionLog()
+        if (returnedIds != null) log?.prune(owner, returnedIds)
+        return dismissedIds(owner) + (log?.pendingIds(owner) ?: emptySet())
+    }
+
+    // endregion
+
     // region Engagement
 
     /** Records a message impression. Call when the message is actually visible, not when it's fetched. */
@@ -429,6 +453,42 @@ object HightouchMessages {
     fun trackDismissed(messageId: String) {
         trackLifecycleEvent(CepEventTracking.MESSAGE_DISMISSED, messageId)
         removeDismissed(messageId)
+    }
+
+    /**
+     * Records that the user acted on a message, such as redeeming its offer, then removes it from
+     * local storage. Syncs keep it out until the server has processed the event; unlike a
+     * dismissal, a later send can deliver the same message again.
+     *
+     * Unlike [trackDismissed], sends nothing for a message that isn't cached, since there's no
+     * campaign data to attach, and nothing for a repeat call, so a double tap counts once.
+     * [completion] runs on the main thread with whether this call consumed a cached message.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun trackConsumed(messageId: String, completion: ((Boolean) -> Unit)? = null) {
+        val (store, owner) = currentStoreAndOwner() ?: return completeOnMain(completion, false)
+        val cached = try {
+            store.message(messageId, owner) != null
+        } catch (e: Exception) {
+            reportError(e)
+            false
+        }
+        if (!cached) return completeOnMain(completion, false)
+        // Records before deleting, as removeDismissed does: a sync after the delete sees the record.
+        if (consumptionLog()?.record(messageId, owner) != true) return completeOnMain(completion, false)
+        // Before the delete is queued: the event reads its attribution from the stored row.
+        trackLifecycleEvent(CepEventTracking.MESSAGE_CONSUMED, messageId)
+        ioScope.launch {
+            val removed = try {
+                store.delete(messageId, owner)
+            } catch (e: Exception) {
+                reportError(e)
+                0
+            }
+            if (removed > 0) notifyChange(HightouchMessagesChange(removedIds = listOf(messageId)))
+            completeOnMain(completion, removed > 0)
+        }
     }
 
     internal fun messageContext(messageId: String): JsonObject? =
