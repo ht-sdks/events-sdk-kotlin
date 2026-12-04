@@ -13,6 +13,7 @@ import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.Configuration
 import com.hightouch.analytics.kotlin.core.platform.plugins.DeviceToken
+import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -129,6 +130,7 @@ class HightouchFirebaseMessagingServiceTest {
             // See HightouchPushTest.newMockAnalytics — keeps setDeviceToken's relaxed-mock cast
             // from blowing up under Robolectric's classloader.
             every { it.find(DeviceToken::class) } returns null
+            every { it.find(DeviceIdPlugin::class) } returns null
         }
     }
 }

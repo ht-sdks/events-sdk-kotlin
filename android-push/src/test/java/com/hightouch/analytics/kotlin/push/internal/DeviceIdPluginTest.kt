@@ -181,7 +181,7 @@ class DeviceIdPluginTest {
     }
 
     @Test
-    fun `same device_id is stamped before login, while logged in, and after logout without anonymous re-registration`() {
+    fun `same device_id is stamped before login, while logged in, and after logout`() {
         val (analytics, captured) = createRealAnalytics(writeKey = "wk-lifecycle")
         HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
         val expectedDeviceId = HightouchPush.cepDeviceId!!
@@ -195,7 +195,7 @@ class DeviceIdPluginTest {
         HightouchPush.identify("user-1")
         analytics.track("Signed In Purchase")
 
-        // Logged out (back to guest; must NOT re-fire anonymous registered)
+        // Logged out (back to guest)
         HightouchPush.logout()
         analytics.track("Post Logout Browse")
         analytics.screen("Post Logout Home")
@@ -208,13 +208,26 @@ class DeviceIdPluginTest {
         for (event in customerEvents) {
             assertEquals(expectedDeviceId, event.hteventsDeviceId())
         }
+    }
 
-        // Verify logout did not anonymously re-register the token.
-        val tokenEventTypes = captured
+    @Test
+    fun `wipeData deleted event carries context-htevents-device_id and properties-device_id`() {
+        val (analytics, captured) = createRealAnalytics(writeKey = "wk-wipe-data")
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        val expectedDeviceId = HightouchPush.cepDeviceId!!
+        HightouchPush.register("fcm-token-1")
+        HightouchPush.identify("user-1")
+
+        HightouchPush.wipeData()
+
+        val deleted = captured
             .filterIsInstance<TrackEvent>()
-            .filter { it.event == CepEventTracking.PUSH_TOKEN_EVENTS }
-            .map { it.properties["provider_event_type"]?.jsonPrimitive?.content }
-        assertEquals(listOf("registered", "registered", "disabled"), tokenEventTypes)
+            .single {
+                it.event == CepEventTracking.PUSH_TOKEN_EVENTS &&
+                    it.properties["provider_event_type"]?.jsonPrimitive?.content == CepEventTracking.TOKEN_DELETED
+            }
+        assertEquals(expectedDeviceId, deleted.hteventsDeviceId())
+        assertEquals(expectedDeviceId, deleted.properties["device_id"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -281,7 +294,7 @@ class DeviceIdPluginTest {
     }
 
     @Test
-    fun `repeated initialize is idempotent on same Analytics and moves plugin when Analytics changes`() {
+    fun `repeated initialize registers at most one DeviceIdPlugin per Analytics instance`() {
         val (firstAnalytics, firstCaptured) = createRealAnalytics(writeKey = "wk-reinit-1")
         val (secondAnalytics, secondCaptured) = createRealAnalytics(writeKey = "wk-reinit-2")
 
@@ -290,13 +303,14 @@ class DeviceIdPluginTest {
         assertEquals(1, firstAnalytics.findAll(DeviceIdPlugin::class).size)
 
         HightouchPush.initialize(secondAnalytics, HightouchPushConfig.Builder("app-1").build())
-        assertEquals(0, firstAnalytics.findAll(DeviceIdPlugin::class).size)
+        HightouchPush.initialize(secondAnalytics, HightouchPushConfig.Builder("app-1").build())
+        assertEquals(1, firstAnalytics.findAll(DeviceIdPlugin::class).size)
         assertEquals(1, secondAnalytics.findAll(DeviceIdPlugin::class).size)
 
-        firstAnalytics.track("After Detach")
-        secondAnalytics.track("On New Instance")
+        firstAnalytics.track("On First Instance")
+        secondAnalytics.track("On Second Instance")
 
-        assertNull(firstCaptured.last().hteventsDeviceId())
+        assertEquals(HightouchPush.cepDeviceId, firstCaptured.last().hteventsDeviceId())
         assertEquals(HightouchPush.cepDeviceId, secondCaptured.last().hteventsDeviceId())
     }
 

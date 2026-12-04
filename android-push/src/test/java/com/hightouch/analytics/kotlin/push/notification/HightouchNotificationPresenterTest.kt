@@ -16,6 +16,7 @@ import com.google.firebase.messaging.RemoteMessage
 import com.hightouch.analytics.kotlin.push.HightouchPush
 import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.HightouchSilentPushListener
+import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.Configuration
@@ -524,6 +525,7 @@ class HightouchNotificationPresenterTest {
             every { it.configuration } returns configuration
             every { it.userId() } returns null
             every { it.anonymousId() } returns "anon"
+            every { it.find(DeviceIdPlugin::class) } returns null
         }
     }
 }
