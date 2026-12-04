@@ -20,6 +20,7 @@ internal class DeviceIdStore(private val dir: File?) {
     constructor(context: Context) : this(context.noBackupFilesDir)
 
     private var cached: String? = null
+    private var warnedUnreadable = false
 
     /**
      * Returns the stored ID, minting and storing one if none exists.
@@ -47,7 +48,10 @@ internal class DeviceIdStore(private val dir: File?) {
             val stored = try {
                 file.readText(Charsets.UTF_8).trim()
             } catch (e: IOException) {
-                Log.w(TAG, "Could not read the device ID; events will omit it until readable", e)
+                if (!warnedUnreadable) {
+                    warnedUnreadable = true
+                    Log.w(TAG, "Could not read the device ID; events will omit it until readable", e)
+                }
                 return null
             }
             if (stored.isNotEmpty()) return stored

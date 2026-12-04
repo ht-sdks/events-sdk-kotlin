@@ -55,7 +55,6 @@ object HightouchPush {
     private var _prefs: PushPreferences? = null
     private var _currentUserId: String? = null
     private var _deviceIdStore: DeviceIdStore? = null
-    private var _deviceIdPlugin: DeviceIdPlugin? = null
     private var _lifecycleObserver: DefaultLifecycleObserver? = null
     private var _appContext: Context? = null
     private var _activityResumeCallbacks: Application.ActivityLifecycleCallbacks? = null
@@ -143,7 +142,6 @@ object HightouchPush {
     }
 
     private fun initInternal(analytics: Analytics, config: HightouchPushConfig, appContext: Context) {
-        val previousAnalytics = _analytics
         _analytics = analytics
         _config = config
         _appContext = appContext
@@ -151,7 +149,9 @@ object HightouchPush {
         _currentUserId = analytics.userId()
         val deviceIdStore = _deviceIdStore ?: DeviceIdStore(appContext).also { _deviceIdStore = it }
         deviceIdStore.getOrCreate()
-        installDeviceIdPlugin(previousAnalytics, analytics, deviceIdStore)
+        if (analytics.find(DeviceIdPlugin::class) == null) {
+            analytics.add(DeviceIdPlugin(deviceIdStore::getOrCreate))
+        }
         // If we have a cached token from a prior process, make it visible on every event.
         _prefs?.token?.let { analytics.setDeviceToken(it) }
         // Proactively pull the current FCM token. `onNewToken` only fires on first-mint/rotation,
@@ -196,21 +196,6 @@ object HightouchPush {
 
     private fun currentNotificationPermission(): OsNotificationPermission? =
         _appContext?.let(OsNotificationPermission::read)
-
-    private fun installDeviceIdPlugin(
-        previousAnalytics: Analytics?,
-        analytics: Analytics,
-        deviceIdStore: DeviceIdStore,
-    ) {
-        val existing = _deviceIdPlugin
-        if (existing != null && previousAnalytics === analytics) return
-        if (existing != null && previousAnalytics != null) {
-            previousAnalytics.remove(existing)
-        }
-        val plugin = DeviceIdPlugin { deviceIdStore.getOrCreate() }
-        _deviceIdPlugin = plugin
-        analytics.add(plugin)
-    }
 
     /**
      * Observe app foreground transitions so the token-upload heartbeat also fires when a
@@ -602,8 +587,7 @@ object HightouchPush {
     @VisibleForTesting
     @Synchronized
     internal fun resetForTesting() {
-        _deviceIdPlugin?.let { plugin -> _analytics?.remove(plugin) }
-        _deviceIdPlugin = null
+        _analytics?.let { a -> a.find(DeviceIdPlugin::class)?.let(a::remove) }
         _analytics = null
         _config = null
         _prefs = null
