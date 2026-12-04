@@ -401,51 +401,71 @@ object HightouchMessages {
 
     // region Engagement
 
-    /** Records a message impression. Call when the message is actually visible, not when it's fetched. */
+    /**
+     * Records a message impression. Call when the message is actually visible, not when it's fetched.
+     *
+     * [attributionId] is sent as `attribution_id`; it defaults to the cached message's
+     * [HightouchMessage.attributionId], and a non-empty value passed here wins.
+     */
     @JvmStatic
-    fun trackImpression(messageId: String) {
-        trackLifecycleEvent(CepEventTracking.MESSAGE_DISPLAYED, messageId)
+    @JvmOverloads
+    fun trackImpression(messageId: String, attributionId: String? = null) {
+        trackLifecycleEvent(CepEventTracking.MESSAGE_DISPLAYED, messageId, attributionId = attributionId)
     }
 
     /**
      * Records a click. The host performs whatever the tap does; [identifier] names what was
-     * tapped and defaults to `"default"`, as a push body tap does.
+     * tapped and defaults to `"default"`, as a push body tap does. [attributionId] works as in
+     * [trackImpression].
      */
     @JvmStatic
     @JvmOverloads
-    fun trackClick(messageId: String, identifier: String? = null) {
+    fun trackClick(messageId: String, identifier: String? = null, attributionId: String? = null) {
         trackLifecycleEvent(
             CepEventTracking.MESSAGE_CLICKED,
             messageId,
             action = buildJsonObject { put("identifier", identifier ?: "default") },
+            attributionId = attributionId,
         )
     }
 
     /**
      * Records that the user dismissed a message, then removes it from local storage. A later sync
-     * won't bring it back.
+     * won't bring it back. [attributionId] works as in [trackImpression].
      */
     @JvmStatic
-    fun trackDismissed(messageId: String) {
-        trackLifecycleEvent(CepEventTracking.MESSAGE_DISMISSED, messageId)
+    @JvmOverloads
+    fun trackDismissed(messageId: String, attributionId: String? = null) {
+        trackLifecycleEvent(CepEventTracking.MESSAGE_DISMISSED, messageId, attributionId = attributionId)
         removeDismissed(messageId)
     }
 
-    internal fun messageContext(messageId: String): JsonObject? =
-        message(messageId)?.raw?.get("messageContext") as? JsonObject
+    internal fun messageContext(messageId: String): JsonObject? = message(messageId)?.messageContext
 
-    private fun trackLifecycleEvent(providerEventType: String, messageId: String, action: JsonObject? = null) {
+    /**
+     * `attribution_id` is set only as an explicit property, never copied into `messageContext`:
+     * the warehouse snake-cases context keys into columns, so a second copy would collide.
+     */
+    private fun trackLifecycleEvent(
+        providerEventType: String,
+        messageId: String,
+        action: JsonObject? = null,
+        attributionId: String? = null,
+    ) {
         // A message can be tapped before HightouchPush.initialize runs; nothing to send to then.
         if (HightouchPush.cepAnalytics == null) return
 
+        val cached = message(messageId)
+        val resolvedAttributionId = attributionId?.takeIf { it.isNotEmpty() } ?: cached?.attributionId
         CepEventTracking.track(
             name = CepEventTracking.ENGAGEMENT_EVENTS,
             properties = buildJsonObject {
                 action?.let { put("action", it) }
                 put("provider_event_type", providerEventType)
                 put("message_id", messageId)
+                resolvedAttributionId?.let { put("attribution_id", it) }
             },
-            messageContext = messageContext(messageId),
+            messageContext = cached?.messageContext,
             channel = CepEventTracking.Channel.IN_APP,
         )
     }

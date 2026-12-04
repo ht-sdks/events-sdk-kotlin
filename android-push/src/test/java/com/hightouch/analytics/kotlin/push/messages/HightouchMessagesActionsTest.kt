@@ -88,10 +88,11 @@ class HightouchMessagesActionsTest {
 
     private fun JsonObject.str(key: String) = this[key]?.jsonPrimitive?.content
 
-    private fun contextMessage(id: String, withContext: Boolean = true): HightouchMessage =
+    private fun contextMessage(id: String, withContext: Boolean = true, attributionId: String? = null): HightouchMessage =
         HightouchMessage.fromRaw(
             buildJsonObject {
                 put("messageId", id)
+                attributionId?.let { put("attributionId", it) }
                 if (withContext) {
                     put("messageContext", buildJsonObject {
                         put("executionId", "exec-1")
@@ -238,6 +239,61 @@ class HightouchMessagesActionsTest {
             assertEquals("camp-1", event.str("campaignId"))
             assertEquals("run-1", event.str("campaignRunId"))
         }
+    }
+
+    // Attribution id
+
+    @Test
+    fun `engagement events carry attribution_id from the cached message`() {
+        initializeBoth(contextMessage("msg-attr", attributionId = "attr-1"))
+
+        HightouchMessages.trackImpression("msg-attr")
+        HightouchMessages.trackClick("msg-attr", "cta")
+        HightouchMessages.trackDismissed("msg-attr")
+
+        val events = engagementEvents()
+        assertEquals(3, events.size)
+        for (event in events) {
+            assertEquals("attr-1", event.str("attribution_id"))
+            assertEquals("msg-attr", event.str("message_id"))
+            assertNull("the id must appear once, as attribution_id", event["attributionId"])
+            assertEquals("exec-1", event.str("executionId"))
+        }
+    }
+
+    @Test
+    fun `engagement events omit attribution_id when the message has none`() {
+        initializeBoth(contextMessage("msg-no-attr"))
+
+        HightouchMessages.trackImpression("msg-no-attr")
+        HightouchMessages.trackClick("msg-no-attr")
+        HightouchMessages.trackDismissed("msg-no-attr")
+
+        val events = engagementEvents()
+        assertEquals(3, events.size)
+        for (event in events) assertNull(event["attribution_id"])
+    }
+
+    @Test
+    fun `an explicit attributionId wins over the cached message's`() {
+        initializeBoth(contextMessage("msg-override", attributionId = "attr-cached"))
+
+        HightouchMessages.trackImpression("msg-override", attributionId = "attr-explicit")
+        HightouchMessages.trackClick("msg-override", "cta", attributionId = "attr-explicit")
+        HightouchMessages.trackDismissed("msg-override", attributionId = "attr-explicit")
+
+        val events = engagementEvents()
+        assertEquals(3, events.size)
+        for (event in events) assertEquals("attr-explicit", event.str("attribution_id"))
+    }
+
+    @Test
+    fun `an explicit attributionId is sent for a message that is not cached`() {
+        initializePush()
+
+        HightouchMessages.trackClick("msg-uncached", attributionId = "attr-explicit")
+
+        assertEquals("attr-explicit", engagementEvents().single().str("attribution_id"))
     }
 
     // Storage effects
