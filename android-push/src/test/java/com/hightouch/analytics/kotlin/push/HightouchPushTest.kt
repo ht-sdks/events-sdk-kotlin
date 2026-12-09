@@ -388,6 +388,7 @@ class HightouchPushTest {
                 lastUploadedAtMillis = 1_000L,
                 nowMillis = 1_000L,
                 intervalMillis = interval,
+                permissionChanged = false,
             ),
         )
     }
@@ -402,6 +403,7 @@ class HightouchPushTest {
                 lastUploadedAtMillis = now - (interval - 1),
                 nowMillis = now,
                 intervalMillis = interval,
+                permissionChanged = false,
             ),
         )
     }
@@ -416,6 +418,7 @@ class HightouchPushTest {
                 lastUploadedAtMillis = now - interval,
                 nowMillis = now,
                 intervalMillis = interval,
+                permissionChanged = false,
             ),
         )
     }
@@ -430,6 +433,7 @@ class HightouchPushTest {
                 lastUploadedAtMillis = now + 1, // stamped while the wall clock was ahead
                 nowMillis = now,
                 intervalMillis = interval,
+                permissionChanged = false,
             ),
         )
     }
@@ -445,6 +449,7 @@ class HightouchPushTest {
                 lastUploadedAtMillis = 0L,
                 nowMillis = System.currentTimeMillis(),
                 intervalMillis = interval,
+                permissionChanged = false,
             ),
         )
     }
@@ -459,6 +464,7 @@ class HightouchPushTest {
                 lastUploadedAtMillis = now,
                 nowMillis = now,
                 intervalMillis = interval,
+                permissionChanged = false,
             ),
         )
     }

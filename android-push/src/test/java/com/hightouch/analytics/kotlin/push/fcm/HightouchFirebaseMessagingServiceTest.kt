@@ -4,6 +4,7 @@ package com.hightouch.analytics.kotlin.push.fcm
 
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 
+import android.app.NotificationManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.google.firebase.messaging.RemoteMessage
@@ -13,6 +14,7 @@ import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.Configuration
 import com.hightouch.analytics.kotlin.core.platform.plugins.DeviceToken
+import io.mockk.clearMocks
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -26,6 +28,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -107,6 +110,133 @@ class HightouchFirebaseMessagingServiceTest {
         val claimed = HightouchFirebaseMessagingService.handleMessageReceived(context, msg)
 
         assertFalse(claimed)
+    }
+
+    // MARK: - receive-time permission re-check
+
+    @Test
+    fun `a Hightouch push after a permission flip uploads registered and flushes`() {
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-abc")
+        val events = captureTokenEvents()
+        setNotificationsEnabled(false)
+
+        val claimed = HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("hightouch" to """{"messageId":"m-1"}""")),
+        )
+
+        assertTrue(claimed)
+        assertEquals(listOf("registered"), events.map { it["provider_event_type"]?.jsonPrimitive?.content })
+        assertEquals("denied", events.single()["os_notification_permission"]?.jsonPrimitive?.content)
+        verify(exactly = 1) { analytics.flush() }
+    }
+
+    @Test
+    fun `a silent Hightouch push after a permission flip uploads registered and flushes`() {
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-abc")
+        val events = captureTokenEvents()
+        setNotificationsEnabled(false)
+
+        HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("hightouch" to """{"messageId":"m-1","isSilent":true}""")),
+        )
+
+        assertEquals("denied", events.single()["os_notification_permission"]?.jsonPrimitive?.content)
+        verify(exactly = 1) { analytics.flush() }
+    }
+
+    @Test
+    fun `a command push after a permission flip uploads registered and flushes`() {
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-abc")
+        val events = captureTokenEvents()
+        setNotificationsEnabled(false)
+
+        val claimed = HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("hightouch" to """{"command":{"verb":"syncMessages"}}""")),
+        )
+
+        assertTrue(claimed)
+        assertEquals("denied", events.single()["os_notification_permission"]?.jsonPrimitive?.content)
+        verify(atLeast = 1) { analytics.flush() }
+    }
+
+    @Test
+    fun `a Hightouch push with no permission change uploads nothing and does not flush`() {
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-abc")
+        val events = captureTokenEvents()
+
+        HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("hightouch" to """{"messageId":"m-1"}""")),
+        )
+
+        assertTrue(events.isEmpty())
+        verify(exactly = 0) { analytics.flush() }
+    }
+
+    @Test
+    fun `a non-Hightouch message does not re-check the permission`() {
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-abc")
+        val events = captureTokenEvents()
+        setNotificationsEnabled(false)
+
+        HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("other_provider" to """{"campaignId":1}""")),
+        )
+
+        assertTrue(events.isEmpty())
+        verify(exactly = 0) { analytics.flush() }
+        assertEquals("authorized", PushPreferences(context).lastReportedNotificationPermission)
+    }
+
+    @Test
+    fun `a Hightouch push while data collection is off uploads nothing and does not flush`() {
+        every { analytics.dataCollectionEnabled } returns false
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+        HightouchPush.register("fcm-abc")
+        val events = captureTokenEvents()
+        setNotificationsEnabled(false)
+
+        HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("hightouch" to """{"messageId":"m-1"}""")),
+        )
+
+        assertTrue(events.isEmpty())
+        verify(exactly = 0) { analytics.flush() }
+    }
+
+    @Test
+    fun `a Hightouch push before initialize is claimed and does not throw`() {
+        PushPreferences(context).token = "fcm-from-a-prior-process"
+
+        val claimed = HightouchFirebaseMessagingService.handleMessageReceived(
+            context,
+            mockRemoteMessage(mapOf("hightouch" to """{"messageId":"m-1"}""")),
+        )
+
+        assertTrue(claimed)
+        verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
+    }
+
+    /** Collects the token events tracked from here on. */
+    private fun captureTokenEvents(): List<JsonObject> {
+        clearMocks(analytics, answers = false)
+        val events = mutableListOf<JsonObject>()
+        every { analytics.track("CEP Push Token Events", capture(events), any()) } returns Unit
+        return events
+    }
+
+    private fun setNotificationsEnabled(enabled: Boolean) {
+        shadowOf(context.getSystemService(NotificationManager::class.java)).setNotificationsEnabled(enabled)
     }
 
     private fun mockRemoteMessage(data: Map<String, String>): RemoteMessage {
