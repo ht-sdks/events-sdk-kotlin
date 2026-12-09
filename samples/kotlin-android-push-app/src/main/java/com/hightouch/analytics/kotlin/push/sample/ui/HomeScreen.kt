@@ -9,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.Button
 import androidx.compose.material.ButtonDefaults
+import androidx.compose.material.Divider
 import androidx.compose.material.Scaffold
 import androidx.compose.material.Text
 import androidx.compose.material.TopAppBar
@@ -34,6 +35,7 @@ fun HomeScreen(
         ) {
             StatusPanel(onDataWiped = onDataWiped)
 
+            Divider()
             Button(
                 onClick = onOpenSilentPushLog,
                 modifier = Modifier.fillMaxWidth(),
