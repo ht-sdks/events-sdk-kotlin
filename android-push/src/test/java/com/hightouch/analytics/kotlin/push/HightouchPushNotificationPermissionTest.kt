@@ -5,15 +5,13 @@ package com.hightouch.analytics.kotlin.push
 import android.app.Activity
 import android.app.NotificationManager
 import android.content.Context
+import android.content.ContextWrapper
 import androidx.test.core.app.ApplicationProvider
 import com.hightouch.analytics.kotlin.core.Analytics
-import com.hightouch.analytics.kotlin.core.Configuration
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
-import com.hightouch.analytics.kotlin.core.platform.plugins.DeviceToken
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import io.mockk.clearMocks
 import io.mockk.every
-import io.mockk.mockk
 import io.mockk.verify
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonObject
@@ -44,7 +42,7 @@ class HightouchPushNotificationPermissionTest {
         context = ApplicationProvider.getApplicationContext()
         PushPreferences(context).clear()
         HightouchPush.resetForTesting()
-        analytics = newMockAnalytics(context)
+        analytics = mockPushAnalytics(context)
         every { analytics.track("CEP Push Token Events", capture(tokenEvents), any()) } returns Unit
     }
 
@@ -310,20 +308,139 @@ class HightouchPushNotificationPermissionTest {
     }
 
     @Test
-    fun `an activity resume after reset does nothing`() {
+    fun `reset unregisters the activity resume check`() {
         initialize()
-        HightouchPush.register("fcm-token")
         HightouchPush.resetForTesting()
+        initializeWith(NonApplicationContext(context))
+        HightouchPush.register("fcm-token")
         tokenEvents.clear()
 
         setNotificationsEnabled(false)
         Robolectric.buildActivity(Activity::class.java).setup()
 
+        assertTrue("a leaked callback would have uploaded on resume", tokenEvents.isEmpty())
+        HightouchPush.refreshNotificationPermission()
+        assertEquals(listOf("denied"), tokenEvents.map(::permissionOf))
+    }
+
+    @Test
+    fun `a non-Application context skips the activity resume check`() {
+        initializeWith(NonApplicationContext(context))
+
+        assertFalse(HightouchPush.hasActivityResumeCheck)
+    }
+
+    // MARK: - collection off or analytics disabled after a registration
+
+    @Test
+    fun `opting out after a registration uploads nothing when the permission flips`() {
+        initialize()
+        HightouchPush.register("fcm-token")
+        val stampBefore = PushPreferences(context).lastUploadedAtMillis
+        HightouchPush.setDataCollectionEnabled(false)
+        clearMocks(analytics, answers = false)
+
+        setNotificationsEnabled(false)
+        HightouchPush.refreshNotificationPermission()
+        HightouchPush.onPushReceived()
+        Robolectric.buildActivity(Activity::class.java).setup()
+
+        assertFalse(HightouchPush.registerIfDue("fcm-token"))
+        verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
+        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
+        assertEquals(stampBefore, PushPreferences(context).lastUploadedAtMillis)
+        assertEquals("authorized", PushPreferences(context).lastReportedNotificationPermission)
+    }
+
+    @Test
+    fun `opting back in after a flip while opted out reports the new permission`() {
+        initialize()
+        HightouchPush.register("fcm-token")
+        HightouchPush.setDataCollectionEnabled(false)
+        setNotificationsEnabled(false)
+        HightouchPush.refreshNotificationPermission()
+        tokenEvents.clear()
+
+        HightouchPush.setDataCollectionEnabled(true)
+
+        assertEquals(listOf("denied"), tokenEvents.map(::permissionOf))
+    }
+
+    @Test
+    fun `while analytics is disabled, resumes and pushes register nothing for an unchanged token`() {
+        initialize()
+        HightouchPush.register("fcm-token")
+        val stampBefore = PushPreferences(context).lastUploadedAtMillis
+        every { analytics.enabled } returns false
+        clearMocks(analytics, answers = false)
+        tokenEvents.clear()
+
+        setNotificationsEnabled(false)
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        activity.pause().resume()
+        HightouchPush.onPushReceived()
+
+        assertFalse(HightouchPush.registerIfDue("fcm-token"))
+        verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
+        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
+        assertEquals(stampBefore, PushPreferences(context).lastUploadedAtMillis)
+        assertEquals("authorized", PushPreferences(context).lastReportedNotificationPermission)
+
+        every { analytics.enabled } returns true
+        activity.pause().resume()
+
+        assertEquals(listOf("denied"), tokenEvents.map(::permissionOf))
+    }
+
+    @Test
+    fun `while analytics is disabled a rotated token is still stored`() {
+        initialize()
+        HightouchPush.register("fcm-token")
+        every { analytics.enabled } returns false
+
+        assertTrue(HightouchPush.registerIfDue("fcm-token-2"))
+
+        assertEquals("fcm-token-2", PushPreferences(context).token)
+        assertEquals(0L, PushPreferences(context).lastUploadedAtMillis)
+        assertNull(PushPreferences(context).lastReportedNotificationPermission)
+    }
+
+    // MARK: - receive-time re-check
+
+    @Test
+    fun `onPushReceived before initialize does nothing`() {
+        PushPreferences(context).token = "fcm-token"
+
+        HightouchPush.onPushReceived()
+
+        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
+    }
+
+    @Test
+    fun `onPushReceived uploads a flip through trackAndFlush only`() {
+        initialize()
+        HightouchPush.register("fcm-token")
+        val flushed = mutableListOf<JsonObject>()
+        every { analytics.trackAndFlush("CEP Push Token Events", capture(flushed), any()) } returns Unit
+        clearMocks(analytics, answers = false)
+        tokenEvents.clear()
+        setNotificationsEnabled(false)
+
+        HightouchPush.onPushReceived()
+        HightouchPush.onPushReceived()
+
+        assertEquals(listOf("denied"), flushed.map(::permissionOf))
         assertTrue(tokenEvents.isEmpty())
+        verify(exactly = 0) { analytics.flush() }
     }
 
     private fun initialize() {
         HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").build())
+    }
+
+    private fun initializeWith(application: Context) {
+        every { analytics.configuration.application } returns application
+        initialize()
     }
 
     private fun setNotificationsEnabled(enabled: Boolean) {
@@ -336,20 +453,9 @@ class HightouchPushNotificationPermissionTest {
     private fun providerEventType(properties: JsonObject): String? =
         properties["provider_event_type"]?.jsonPrimitive?.content
 
-    private fun newMockAnalytics(appContext: Context): Analytics {
-        val configuration = mockk<Configuration>(relaxed = true)
-        every { configuration.application } returns appContext
-        return mockk<Analytics>(relaxed = true).also {
-            every { it.configuration } returns configuration
-            every { it.userId() } returns null
-            every { it.anonymousId() } returns "anon-123"
-            every { it.enabled } returns true
-            var dataCollectionEnabled = true
-            every { it.dataCollectionEnabled } answers { dataCollectionEnabled }
-            every { it.dataCollectionEnabled = any() } answers { dataCollectionEnabled = firstArg() }
-            // See HightouchPushTest.newMockAnalytics.
-            every { it.find(DeviceToken::class) } returns null
-        }
+    /** A context whose application context is itself, so it is never an [android.app.Application]. */
+    private class NonApplicationContext(base: Context) : ContextWrapper(base) {
+        override fun getApplicationContext(): Context = this
     }
 
     private companion object {

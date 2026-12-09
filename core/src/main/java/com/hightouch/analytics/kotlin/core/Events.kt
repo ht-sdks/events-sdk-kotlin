@@ -82,6 +82,9 @@ sealed class BaseEvent {
     @kotlinx.serialization.Transient
     internal var bypassDataCollection = false
 
+    @kotlinx.serialization.Transient
+    internal var flushAfterProcessing = false
+
     var enrichment: EnrichmentClosure? = null
 
     companion object {
@@ -138,6 +141,7 @@ sealed class BaseEvent {
             _metadata = original._metadata
             startupIdentityCaptured = original.startupIdentityCaptured
             bypassDataCollection = original.bypassDataCollection
+            flushAfterProcessing = original.flushAfterProcessing
             enrichment = original.enrichment
         }
         @Suppress("UNCHECKED_CAST")

@@ -9,13 +9,10 @@ import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.BaseEvent
-import com.hightouch.analytics.kotlin.core.Configuration
 import com.hightouch.analytics.kotlin.core.TrackEvent
 import com.hightouch.analytics.kotlin.core.platform.EnrichmentClosure
-import com.hightouch.analytics.kotlin.core.platform.plugins.DeviceToken
 import io.mockk.clearMocks
 import io.mockk.every
-import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
 import kotlinx.serialization.json.JsonObject
@@ -49,7 +46,7 @@ class HightouchPushTest {
         // clear prefs from prior tests so token doesn't leak across cases
         PushPreferences(context).clear()
         HightouchPush.resetForTesting()
-        analytics = newMockAnalytics(context, userId = null, anonymousId = "anon-123")
+        analytics = mockPushAnalytics(context)
     }
 
     @After
@@ -911,35 +908,4 @@ class HightouchPushTest {
 
     private fun providerEventType(event: BaseEvent): String? =
         (event as TrackEvent).properties["provider_event_type"]?.jsonPrimitive?.content
-
-    /** Makes the mock's switch behave like the real property: a write is seen by later reads. */
-    private fun stubDataCollectionSwitch(analytics: Analytics, initiallyEnabled: Boolean) {
-        var enabled = initiallyEnabled
-        every { analytics.dataCollectionEnabled } answers { enabled }
-        every { analytics.dataCollectionEnabled = any() } answers { enabled = firstArg() }
-    }
-
-    private fun newMockAnalytics(
-        appContext: Context,
-        userId: String?,
-        anonymousId: String,
-    ): Analytics {
-        val configuration = mockk<Configuration>(relaxed = true)
-        every { configuration.application } returns appContext
-
-        return mockk<Analytics>(relaxed = true).also {
-            every { it.configuration } returns configuration
-            every { it.userId() } returns userId
-            every { it.anonymousId() } returns anonymousId
-            // A relaxed mock returns false for Booleans; register() gates the heartbeat stamp
-            // on enabled, so mirror the real default.
-            every { it.enabled } returns true
-            stubDataCollectionSwitch(it, initiallyEnabled = true)
-            // setDeviceToken does `find(DeviceToken::class) as DeviceToken`. With a relaxed mock,
-            // find() returns a generic Plugin mock from MockK's classloader; the cast then fails
-            // with ClassCastException under Robolectric's separate classloader. Force null so
-            // setDeviceToken takes the create-and-add branch instead.
-            every { it.find(DeviceToken::class) } returns null
-        }
-    }
 }

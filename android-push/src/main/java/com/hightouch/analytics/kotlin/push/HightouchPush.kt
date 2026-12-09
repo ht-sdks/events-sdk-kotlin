@@ -180,7 +180,14 @@ object HightouchPush {
      */
     private fun registerActivityResumeCheck(appContext: Context) {
         if (_activityResumeCallbacks != null) return
-        val application = appContext as? Application ?: return
+        val application = appContext as? Application ?: run {
+            Log.w(
+                TAG,
+                "Application context unavailable; notification permission changes are reported " +
+                    "on push receipt and refreshNotificationPermission() only.",
+            )
+            return
+        }
         val callbacks = object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
                 refreshNotificationPermission()
@@ -271,13 +278,18 @@ object HightouchPush {
      * without atomicity they could observe a stale state and upload, firing a duplicate
      * "registered".
      *
-     * @return whether the token was uploaded.
+     * While analytics is disabled or data collection is off, an unchanged token is skipped: the
+     * event would be dropped, and these checks run on every activity resume. A rotated token is
+     * still registered so it is stored locally. Turning collection back on registers it again.
+     *
+     * @param flush upload the event as soon as it is processed (see [onPushReceived]).
+     * @return whether the token was registered.
      */
     @Synchronized
-    internal fun registerIfDue(token: String): Boolean {
+    internal fun registerIfDue(token: String, flush: Boolean = false): Boolean {
         val prefs = _prefs ?: return false
         val analytics = _analytics ?: return false
-        if (!analytics.dataCollectionEnabled && token == prefs.token && prefs.lastUploadedAtMillis == 0L) {
+        if ((!analytics.enabled || !analytics.dataCollectionEnabled) && token == prefs.token) {
             return false
         }
         val intervalMillis = _config?.tokenUploadIntervalMillis
@@ -292,7 +304,7 @@ object HightouchPush {
                     prefs.lastReportedNotificationPermission,
             )
         ) {
-            register(token)
+            registerToken(token, flush)
             return true
         }
         return false
@@ -333,6 +345,11 @@ object HightouchPush {
     @JvmStatic
     @Synchronized
     fun register(token: String) {
+        registerToken(token, flush = false)
+    }
+
+    @Synchronized
+    private fun registerToken(token: String, flush: Boolean) {
         val prefs = _prefs ?: error("[HightouchPush] Call initialize() before register().")
         val analytics = analyticsOrError()
         val permission = currentNotificationPermission()
@@ -353,6 +370,7 @@ object HightouchPush {
             enrichment = { event ->
                 event?.also { e -> e.userId = capturedUserId.orEmpty() }
             },
+            flush = flush,
         )
         if (analytics.enabled && analytics.dataCollectionEnabled) {
             prefs.lastUploadedAtMillis = System.currentTimeMillis()
@@ -524,17 +542,15 @@ object HightouchPush {
     /**
      * Receive-time re-check, called by [HightouchFirebaseMessagingService] for every Hightouch
      * push. A user who turned notifications off in Settings and never reopens the app is corrected
-     * here, after one push. Flushes an upload straight away, since a process started for the push
-     * may not live long. Does nothing when the SDK is not initialized, e.g. in a cold-started
-     * process whose host app initializes it later.
+     * here, after one push. An upload is flushed as soon as the event is processed, since a
+     * process started for the push may not live long; if it dies before the request completes,
+     * an event already written to storage goes out on the next launch. Does nothing when the SDK
+     * is not initialized, e.g. in a cold-started process whose host app initializes it later.
      */
     @Synchronized
     internal fun onPushReceived() {
         val token = _prefs?.token ?: return
-        val analytics = _analytics ?: return
-        if (registerIfDue(token) && analytics.enabled && analytics.dataCollectionEnabled) {
-            analytics.flush()
-        }
+        registerIfDue(token, flush = true)
     }
 
     /**
