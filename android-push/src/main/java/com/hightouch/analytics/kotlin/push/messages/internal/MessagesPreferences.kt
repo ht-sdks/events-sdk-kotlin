@@ -5,7 +5,7 @@ import android.content.SharedPreferences
 
 /**
  * Thin wrapper around the messages feature's [SharedPreferences] file. Mirrors the UserDefaults
- * keys iOS uses for the dismissal log and the sync cooldown stamp. Kept out of the SQLite store
+ * keys iOS uses for the dismissal log, the consumption log and the sync cooldown stamp. Kept out of the SQLite store
  * because the store's recovery path deletes and refetches it.
  */
 internal class MessagesPreferences(context: Context) {
@@ -19,6 +19,15 @@ internal class MessagesPreferences(context: Context) {
         set(value) {
             prefs.edit().apply {
                 if (value == null) remove(KEY_DISMISSED) else putString(KEY_DISMISSED, value)
+            }.apply()
+        }
+
+    /** The consumption log as JSON (`{ownerKey: {messageId: consumedAtMillis}}`), or null if empty. */
+    var consumedJson: String?
+        get() = prefs.getString(KEY_CONSUMED, null)
+        set(value) {
+            prefs.edit().apply {
+                if (value == null) remove(KEY_CONSUMED) else putString(KEY_CONSUMED, value)
             }.apply()
         }
 
@@ -42,6 +51,7 @@ internal class MessagesPreferences(context: Context) {
     companion object {
         const val FILE_NAME = "hightouch_messages_prefs"
         const val KEY_DISMISSED = "dismissed"
+        const val KEY_CONSUMED = "consumed"
         const val KEY_LAST_SYNCED_AT = "last_synced_at_millis"
         const val KEY_LAST_SYNCED_OWNER = "last_synced_owner"
     }

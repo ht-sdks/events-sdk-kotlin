@@ -27,7 +27,9 @@ internal typealias SyncCompletion = (Result<HightouchMessagesChange>) -> Unit
  * @param ownerProvider resolves who the sync is for. Called once per [sync] and again when a
  *   queued follow-up starts.
  * @param deviceTokenProvider the registered FCM token, or null.
- * @param dismissedIds ids to keep out of the cache; read inside the store's write lock.
+ * @param suppressedIds ids to keep out of the cache; read inside the store's write lock. Gets
+ *   the response's ids when the response is complete and the sync stamps the cooldown, so it
+ *   can prune consumptions the server has processed; null otherwise.
  * @param onChange told about every non-empty change.
  * @param callbackPoster runs completions; the main thread by default.
  */
@@ -39,7 +41,7 @@ internal class MessagesSyncCoordinator(
     private val preferences: MessagesPreferences,
     private val ownerProvider: (Analytics) -> MessageOwner?,
     private val deviceTokenProvider: () -> String?,
-    private val dismissedIds: (MessageOwner) -> Set<String>,
+    private val suppressedIds: (owner: MessageOwner, returnedIds: Set<String>?) -> Set<String>,
     private val onChange: (HightouchMessagesChange) -> Unit,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val callbackPoster: (() -> Unit) -> Unit = MessagesMainThread::post,
@@ -160,14 +162,23 @@ internal class MessagesSyncCoordinator(
             if (response.messages.isEmpty()) return Result.failure(error)
         }
 
-        // The server still returns dismissed messages; a lambda so the log is read inside the
-        // write lock, in order with dismissals' deletes.
+        // Only a complete response shows which consumed ids the server dropped. A sync that
+        // doesn't stamp the cooldown (identity or token change) can answer early and empty, before
+        // the gateway links the token, so it prunes nothing either.
+        val returnedIds = if (updatesCooldown && response.malformedCount == 0) {
+            response.messages.mapTo(HashSet()) { it.messageId }
+        } else {
+            null
+        }
+
+        // The server still returns dismissed and not-yet-processed consumed messages; a lambda so
+        // the logs are read inside the write lock, in order with dismissals' and consumptions' deletes.
         val outcome = try {
             store.reconcile(
                 response.messages,
                 owner,
                 config.maxStoredMessages,
-                suppressing = { dismissedIds(owner) },
+                suppressing = { suppressedIds(owner, returnedIds) },
             )
         } catch (e: Exception) {
             analytics.reportInternalError(e)
