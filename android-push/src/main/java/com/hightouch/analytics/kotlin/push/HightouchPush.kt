@@ -1,7 +1,10 @@
 package com.hightouch.analytics.kotlin.push
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -12,6 +15,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.google.firebase.messaging.FirebaseMessaging
 import com.hightouch.analytics.kotlin.push.internal.CustomDataJson
 import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
+import com.hightouch.analytics.kotlin.push.internal.OsNotificationPermission
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.android.Analytics as AndroidAnalytics
@@ -37,6 +41,10 @@ import kotlinx.serialization.json.put
  *   4. On logout, host app calls [logout]. The SDK fires `"CEP Push Token Events"` with
  *      `provider_event_type = "disabled"` and resets analytics state.
  *
+ * Both token events carry the OS notification permission. A change in it is re-reported as a
+ * `"registered"` event on activity resume, on a received Hightouch push, and on
+ * [refreshNotificationPermission].
+ *
  * Thread safety: state mutations are synchronized at the entry-point boundary. Identify does a
  * compound read-check-write on the current user id; the synchronization covers that sequence.
  */
@@ -51,6 +59,9 @@ object HightouchPush {
     private var _currentUserId: String? = null
     private var _deviceIdStore: DeviceIdStore? = null
     private var _lifecycleObserver: DefaultLifecycleObserver? = null
+    private var _appContext: Context? = null
+    private var _activityResumeCallbacks: Application.ActivityLifecycleCallbacks? = null
+    private var _activityResumeApplication: Application? = null
 
     /** The currently identified user id, or null if none. */
     @JvmStatic
@@ -136,6 +147,7 @@ object HightouchPush {
     private fun initInternal(analytics: Analytics, config: HightouchPushConfig, appContext: Context) {
         _analytics = analytics
         _config = config
+        _appContext = appContext
         _prefs = PushPreferences(appContext)
         _currentUserId = analytics.userId()
         if (_deviceIdStore == null) {
@@ -152,8 +164,49 @@ object HightouchPush {
         // process-start (incl. background-start) leg of the upload heartbeat.
         fetchCurrentFcmToken()
         registerForegroundHeartbeat()
+        registerActivityResumeCheck(appContext)
         config.messages?.let { HightouchMessages.initialize(analytics, appContext, it) }
     }
+
+    /**
+     * Re-check the notification permission on every activity resume. The Android 13+ permission
+     * dialog pauses and resumes the activity without stopping it, so the [ProcessLifecycleOwner]
+     * `onStart` heartbeat does not fire when the user answers it; resume does. The check only
+     * uploads when the permission changed or the heartbeat is due.
+     *
+     * Idempotent, like [registerForegroundHeartbeat]. A context that is not an [Application]
+     * (only possible with a custom [Analytics] configuration) skips the hook; the other re-check
+     * paths still run.
+     */
+    private fun registerActivityResumeCheck(appContext: Context) {
+        if (_activityResumeCallbacks != null) return
+        val application = appContext as? Application ?: run {
+            Log.w(
+                TAG,
+                "Application context unavailable; notification permission changes are reported " +
+                    "on push receipt and refreshNotificationPermission() only.",
+            )
+            return
+        }
+        val callbacks = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+                refreshNotificationPermission()
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        }
+        application.registerActivityLifecycleCallbacks(callbacks)
+        _activityResumeCallbacks = callbacks
+        _activityResumeApplication = application
+    }
+
+    private fun currentNotificationPermission(): OsNotificationPermission? =
+        _appContext?.let(OsNotificationPermission::read)
 
     /**
      * Observe app foreground transitions so the token-upload heartbeat also fires when a
@@ -221,16 +274,22 @@ object HightouchPush {
      * Atomically decide (via [shouldUploadToken]) and, if due, [register] the token.
      *
      * Synchronized so the check-and-upload is a single critical section. [initialize]'s direct
-     * fetch and the foreground observer can both resolve a token fetch on the same launch; without
-     * atomicity both could observe a stale timestamp and upload, firing a duplicate "registered".
+     * fetch, the foreground observer and the activity resume check can all run on the same launch;
+     * without atomicity they could observe a stale state and upload, firing a duplicate
+     * "registered".
      *
-     * @return whether the token was uploaded.
+     * While analytics is disabled or data collection is off, an unchanged token is skipped: the
+     * event would be dropped, and these checks run on every activity resume. A rotated token is
+     * still registered so it is stored locally. Turning collection back on registers it again.
+     *
+     * @param flush upload the event as soon as it is processed (see [onPushReceived]).
+     * @return whether the token was registered.
      */
     @Synchronized
-    internal fun registerIfDue(token: String): Boolean {
+    internal fun registerIfDue(token: String, flush: Boolean = false): Boolean {
         val prefs = _prefs ?: return false
         val analytics = _analytics ?: return false
-        if (!analytics.dataCollectionEnabled && token == prefs.token && prefs.lastUploadedAtMillis == 0L) {
+        if ((!analytics.enabled || !analytics.dataCollectionEnabled) && token == prefs.token) {
             return false
         }
         val intervalMillis = _config?.tokenUploadIntervalMillis
@@ -241,9 +300,11 @@ object HightouchPush {
                 lastUploadedAtMillis = prefs.lastUploadedAtMillis,
                 nowMillis = System.currentTimeMillis(),
                 intervalMillis = intervalMillis,
+                permissionChanged = currentNotificationPermission()?.wireValue !=
+                    prefs.lastReportedNotificationPermission,
             )
         ) {
-            register(token)
+            registerToken(token, flush)
             return true
         }
         return false
@@ -251,7 +312,9 @@ object HightouchPush {
 
     /**
      * Whether a cold-start token fetch should re-upload (fire a "registered" event). True when the
-     * token changed since the last upload, or when the heartbeat interval has elapsed since it.
+     * token changed since the last upload, when the OS notification permission differs from the
+     * last reported one (including when none was reported yet), or when the heartbeat interval has
+     * elapsed since the last upload.
      * A [lastUploadedAtMillis] of `0` (never uploaded) always uploads. A stamp in the future
      * (wall clock moved backwards since it was written) also uploads — otherwise the heartbeat
      * would stay suppressed until real time caught up to the bad stamp.
@@ -263,8 +326,10 @@ object HightouchPush {
         lastUploadedAtMillis: Long,
         nowMillis: Long,
         intervalMillis: Long,
+        permissionChanged: Boolean,
     ): Boolean =
         incomingToken != lastUploadedToken ||
+            permissionChanged ||
             nowMillis < lastUploadedAtMillis ||
             (nowMillis - lastUploadedAtMillis) >= intervalMillis
 
@@ -273,14 +338,21 @@ object HightouchPush {
      * a token via `onNewToken`, and by [identify] on user switch.
      *
      * Persists the token, attaches it to all subsequent events via `context.device.token`, and
-     * fires the `"CEP Push Token Events"` event with `provider_event_type = "registered"`. A new
-     * token for an identified user also flushes that event and syncs messages, as [identify] does.
+     * fires the `"CEP Push Token Events"` event with `provider_event_type = "registered"` and the
+     * current OS notification permission. A new token for an identified user also flushes that
+     * event and syncs messages, as [identify] does.
      */
     @JvmStatic
     @Synchronized
     fun register(token: String) {
+        registerToken(token, flush = false)
+    }
+
+    @Synchronized
+    private fun registerToken(token: String, flush: Boolean) {
         val prefs = _prefs ?: error("[HightouchPush] Call initialize() before register().")
         val analytics = analyticsOrError()
+        val permission = currentNotificationPermission()
         val previousToken = prefs.token
         prefs.token = token
         analytics.setDeviceToken(token)
@@ -293,18 +365,22 @@ object HightouchPush {
                 put("provider_event_type", CepEventTracking.TOKEN_REGISTERED)
                 put("token", token)
                 put("platform", "android")
+                permission?.let { put(OsNotificationPermission.PROPERTY, it.wireValue) }
             },
             enrichment = { event ->
                 event?.also { e -> e.userId = capturedUserId.orEmpty() }
             },
+            flush = flush,
         )
         if (analytics.enabled && analytics.dataCollectionEnabled) {
             prefs.lastUploadedAtMillis = System.currentTimeMillis()
+            prefs.lastReportedNotificationPermission = permission?.wireValue
         } else {
             // process() silently drops events while analytics is disabled or data collection is
-            // off. Clear the stamp so the next heartbeat retries the upload instead of treating
+            // off. Clear the stamps so the next heartbeat retries the upload instead of treating
             // the drop as a success.
             prefs.lastUploadedAtMillis = 0L
+            prefs.lastReportedNotificationPermission = null
         }
         // A sync that ran before this token arrived (e.g. the launch sync on a fresh install,
         // racing the token fetch) skipped the fetch for want of one, and nothing else retries it
@@ -380,6 +456,9 @@ object HightouchPush {
                     put("provider_event_type", CepEventTracking.TOKEN_DISABLED)
                     put("token", token)
                     put("userId", outgoingUserId)
+                    currentNotificationPermission()?.let {
+                        put(OsNotificationPermission.PROPERTY, it.wireValue)
+                    }
                 },
                 enrichment = { event ->
                     event?.also {
@@ -442,6 +521,36 @@ object HightouchPush {
         }
         clearLocalUser(analytics)
         prefs.lastUploadedAtMillis = 0L
+        prefs.lastReportedNotificationPermission = null
+    }
+
+    /**
+     * Report the OS notification permission now if it changed since the last report. Call it
+     * right after your app's own `POST_NOTIFICATIONS` request returns, so Hightouch learns the
+     * answer without waiting for the next activity resume.
+     *
+     * Sends a `"registered"` token event only when the permission changed or the re-upload
+     * heartbeat is due. Does nothing before [initialize] or before an FCM token is stored.
+     */
+    @JvmStatic
+    @Synchronized
+    fun refreshNotificationPermission() {
+        val token = _prefs?.token ?: return
+        registerIfDue(token)
+    }
+
+    /**
+     * Receive-time re-check, called by [HightouchFirebaseMessagingService] for every Hightouch
+     * push. A user who turned notifications off in Settings and never reopens the app is corrected
+     * here, after one push. An upload is flushed as soon as the event is processed, since a
+     * process started for the push may not live long; if it dies before the request completes,
+     * an event already written to storage goes out on the next launch. Does nothing when the SDK
+     * is not initialized, e.g. in a cold-started process whose host app initializes it later.
+     */
+    @Synchronized
+    internal fun onPushReceived() {
+        val token = _prefs?.token ?: return
+        registerIfDue(token, flush = true)
     }
 
     /**
@@ -530,6 +639,11 @@ object HightouchPush {
     internal val hasForegroundHeartbeatObserver: Boolean
         @Synchronized get() = _lifecycleObserver != null
 
+    /** True once the activity resume permission check has been registered. */
+    @VisibleForTesting
+    internal val hasActivityResumeCheck: Boolean
+        @Synchronized get() = _activityResumeCallbacks != null
+
     @VisibleForTesting
     @Synchronized
     internal fun resetForTesting() {
@@ -538,6 +652,10 @@ object HightouchPush {
         _prefs = null
         _currentUserId = null
         _deviceIdStore = null
+        _appContext = null
+        _activityResumeCallbacks?.let { _activityResumeApplication?.unregisterActivityLifecycleCallbacks(it) }
+        _activityResumeCallbacks = null
+        _activityResumeApplication = null
         _lifecycleObserver?.let { observer ->
             try {
                 ProcessLifecycleOwner.get().lifecycle.removeObserver(observer)

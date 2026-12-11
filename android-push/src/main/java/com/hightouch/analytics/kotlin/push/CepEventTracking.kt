@@ -74,6 +74,9 @@ internal object CepEventTracking {
      * Track a CEP event via the underlying analytics instance. A no-op if the SDK has not been
      * initialized yet (`HightouchPush.initialize` not called) — events fired before init are
      * intentionally dropped rather than queued.
+     *
+     * [flush] uploads the event as soon as it has been processed, for callers whose process may
+     * not live long. A bypass event is always flushed.
      */
     fun track(
         name: String,
@@ -82,13 +85,14 @@ internal object CepEventTracking {
         enrichment: EnrichmentClosure? = null,
         channel: Channel = Channel.PUSH,
         bypassDataCollection: Boolean = false,
+        flush: Boolean = false,
     ) {
         val analytics = HightouchPush.cepAnalytics ?: return
         val merged = mergedProperties(properties, messageContext, channel)
-        if (bypassDataCollection) {
-            analytics.trackBypassingDataCollection(name, merged, enrichment)
-        } else {
-            analytics.track(name, merged, enrichment)
+        when {
+            bypassDataCollection -> analytics.trackBypassingDataCollection(name, merged, enrichment)
+            flush -> analytics.trackAndFlush(name, merged, enrichment)
+            else -> analytics.track(name, merged, enrichment)
         }
     }
 

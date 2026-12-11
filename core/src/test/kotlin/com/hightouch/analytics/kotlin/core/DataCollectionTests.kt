@@ -854,6 +854,92 @@ class DataCollectionTests {
         }
 
     @Test
+    fun `trackAndFlush uploads after async dispatch without a separate flush`() =
+        runTest {
+            val stdDispatcher = StandardTestDispatcher(testScheduler)
+            val stdScope = TestScope(stdDispatcher)
+            val uploaded = mutableListOf<String>()
+            val configuration = Configuration(
+                writeKey = WRITE_KEY,
+                application = "Test",
+                autoAddSegmentDestination = true,
+                flushAt = 20,
+                flushInterval = 0,
+                requestFactory = capturingRequestFactory(uploaded),
+            )
+            val analytics = testAnalytics(configuration, stdScope, stdDispatcher)
+            stdScope.advanceUntilIdle()
+
+            analytics.trackAndFlush(
+                "CEP Push Token Events",
+                buildJsonObject { put("provider_event_type", "registered") },
+            )
+            stdScope.advanceUntilIdle()
+
+            assertEquals(1, uploaded.size)
+            val eventJson = Json.parseToJsonElement(uploaded.single()).jsonObject["batch"]!!.jsonArray.single().jsonObject
+            assertEquals("registered", eventJson["properties"]!!.jsonObject["provider_event_type"]!!.jsonPrimitive.content)
+            assertFalse(uploaded.single().contains("flushAfterProcessing"))
+            assertTrue(analytics.pendingUploads().isEmpty())
+        }
+
+    @Test
+    fun `trackAndFlush held at startup is delivered and flushes on replay`() =
+        runTest(testDispatcher) {
+            val analytics = newAnalytics()
+            var flushCount = 0
+            analytics.add(object : EventPlugin {
+                override val type = Plugin.Type.Utility
+                override lateinit var analytics: Analytics
+                override fun flush() {
+                    flushCount++
+                }
+            })
+            analytics.pauseEventProcessing()
+
+            analytics.trackAndFlush("CEP Push Token Events")
+            assertTrue(processedEvents.isEmpty())
+            assertEquals(0, flushCount)
+
+            analytics.resumeEventProcessing()
+
+            assertEquals(listOf("CEP Push Token Events"), processedTrackNames())
+            assertEquals(1, flushCount)
+        }
+
+    @Test
+    fun `trackAndFlush is dropped and does not flush while data collection is off`() {
+        val analytics = newAnalytics(dataCollectionEnabledByDefault = false)
+        var flushCount = 0
+        analytics.add(object : EventPlugin {
+            override val type = Plugin.Type.Utility
+            override lateinit var analytics: Analytics
+            override fun flush() {
+                flushCount++
+            }
+        })
+
+        analytics.trackAndFlush("CEP Push Token Events")
+
+        assertTrue(processedEvents.isEmpty())
+        assertEquals(0, flushCount)
+    }
+
+    @Test
+    fun `flushAfterProcessing survives a plugin copy`() {
+        val event = TrackEvent(event = "CEP Push Token Events", properties = emptyJsonObject).apply {
+            anonymousId = "anon"
+            messageId = "m"
+            timestamp = "t"
+            context = emptyJsonObject
+            integrations = emptyJsonObject
+            flushAfterProcessing = true
+        }
+
+        assertTrue(event.copy<TrackEvent>().flushAfterProcessing)
+    }
+
+    @Test
     fun `offline and HTTP 500 failures on deleted batch retry and upload after restart while collection stays off`() {
         // Case 1: HTTP 500 failure followed by restart with collection still off.
         val serverAttempts = AtomicInteger(0)
