@@ -409,6 +409,7 @@ class ActionRouterTest {
             every { it.configuration } returns configuration
             every { it.userId() } returns null
             every { it.anonymousId() } returns "anon"
+            every { it.find(DeviceIdPlugin::class) } returns null
         }
     }
 }
