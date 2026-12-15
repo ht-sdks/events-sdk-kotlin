@@ -22,7 +22,6 @@ internal class MessagesPreferences(context: Context) {
             }.apply()
         }
 
-    /** The consumption log as JSON (`{ownerKey: {messageId: consumedAtMillis}}`), or null if empty. */
     var consumedJson: String?
         get() = prefs.getString(KEY_CONSUMED, null)
         set(value) {

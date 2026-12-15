@@ -410,11 +410,6 @@ object HightouchMessages {
     internal fun consumedIds(owner: MessageOwner): Set<String> =
         consumptionLog()?.pendingIds(owner) ?: emptySet()
 
-    /**
-     * What a sync keeps out of the cache. Runs inside the store's write lock, so pruning and reading
-     * the consumption log are ordered with [trackConsumed]'s delete. [returnedIds] is null when the
-     * response can't show which consumptions the server has processed.
-     */
     internal fun suppressedIds(owner: MessageOwner, returnedIds: Set<String>?): Set<String> {
         val log = consumptionLog()
         if (returnedIds != null) log?.prune(owner, returnedIds)
@@ -464,15 +459,6 @@ object HightouchMessages {
         removeDismissed(messageId)
     }
 
-    /**
-     * Records that the user acted on a message, such as redeeming its offer, then removes it from
-     * local storage. Syncs keep it out until the server has processed the event; unlike a
-     * dismissal, a later send can deliver the same message again.
-     *
-     * Unlike [trackDismissed], sends nothing for a message that isn't cached, since there's no
-     * campaign data to attach, and nothing for a repeat call, so a double tap counts once.
-     * [completion] runs on the main thread with whether this call consumed a cached message.
-     */
     @JvmStatic
     @JvmOverloads
     fun trackConsumed(messageId: String, completion: ((Boolean) -> Unit)? = null) {
@@ -484,9 +470,7 @@ object HightouchMessages {
             false
         }
         if (!cached) return completeOnMain(completion, false)
-        // Records before deleting, as removeDismissed does: a sync after the delete sees the record.
         if (consumptionLog()?.record(messageId, owner) != true) return completeOnMain(completion, false)
-        // Before the delete is queued: the event reads its attribution from the stored row.
         trackLifecycleEvent(CepEventTracking.MESSAGE_CONSUMED, messageId)
         ioScope.launch {
             val removed = try {

@@ -162,9 +162,6 @@ internal class MessagesSyncCoordinator(
             if (response.messages.isEmpty()) return Result.failure(error)
         }
 
-        // Only a complete response shows which consumed ids the server dropped. A sync that
-        // doesn't stamp the cooldown (identity or token change) can answer early and empty, before
-        // the gateway links the token, so it prunes nothing either.
         val returnedIds = if (updatesCooldown && response.malformedCount == 0) {
             response.messages.mapTo(HashSet()) { it.messageId }
         } else {

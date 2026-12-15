@@ -43,7 +43,6 @@ class MessagesSyncCoordinatorTest {
     private val changes = Collections.synchronizedList(ArrayList<HightouchMessagesChange>())
     private var dismissed: Set<String> = emptySet()
 
-    /** What each reconcile passed as `returnedIds`. */
     private val returnedIdsSeen = Collections.synchronizedList(ArrayList<Set<String>?>())
 
     @Before

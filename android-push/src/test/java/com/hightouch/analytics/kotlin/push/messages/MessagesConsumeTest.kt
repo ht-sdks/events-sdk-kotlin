@@ -25,7 +25,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/** `trackConsumed` end to end, through real syncs. Mirrors iOS `MessagesConsume_Tests`. */
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE)
 class MessagesConsumeTest {
@@ -51,7 +50,6 @@ class MessagesConsumeTest {
         val messages = HightouchMessagesConfig.Builder().setSyncOnLaunch(false).build()
         HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app-1").setMessages(messages).build())
         HightouchPush.register("fcm-token")
-        // Let the token-change sync finish before the tests queue their responses.
         settle()
     }
 
@@ -109,7 +107,6 @@ class MessagesConsumeTest {
         assertEquals("re-delivery works once the server has processed the consume", listOf("m1", "m2"), cachedIds())
     }
 
-    /** The coordinator passes null `returnedIds` for an identity- or token-change sync. */
     @Test
     fun `suppression without returned ids leaves the log alone`() {
         syncReturning("m1")
