@@ -14,11 +14,11 @@ repositories { mavenCentral() }
 
 dependencies {
     // Android + push notifications:
-    implementation 'com.hightouch.analytics.kotlin:android-push:0.1.0'
+    implementation 'com.hightouch.analytics.kotlin:android-push:0.2.0'
     // …or Android without FCM push:
-    implementation 'com.hightouch.analytics.kotlin:android:0.1.0'
+    implementation 'com.hightouch.analytics.kotlin:android:0.2.0'
     // …or pure JVM:
-    implementation 'com.hightouch.analytics.kotlin:core:0.1.0'
+    implementation 'com.hightouch.analytics.kotlin:core:0.2.0'
 }
 ```
 
@@ -33,7 +33,7 @@ under the `com.github.ht-sdks.events-sdk-kotlin` group:
 repositories { maven { url 'https://jitpack.io' } }
 
 dependencies {
-    implementation 'com.github.ht-sdks.events-sdk-kotlin:android-push:0.1.0'
+    implementation 'com.github.ht-sdks.events-sdk-kotlin:android-push:0.2.0'
 }
 ```
 

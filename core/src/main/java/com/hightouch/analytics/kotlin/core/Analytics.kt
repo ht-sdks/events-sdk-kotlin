@@ -13,6 +13,7 @@ import com.hightouch.analytics.kotlin.core.platform.plugins.logger.*
 import com.hightouch.analytics.kotlin.core.utilities.JsonAnySerializer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.Json.Default.decodeFromJsonElement
@@ -33,6 +34,7 @@ import kotlin.reflect.KClass
  * @property networkIODispatcher coroutine dispatcher that runs the network tasks
  * @property fileIODispatcher coroutine dispatcher that runs the file related tasks
  */
+@OptIn(InternalHightouchApi::class)
 open class Analytics protected constructor(
     val configuration: Configuration,
     coroutineConfig: CoroutineConfiguration,
@@ -48,13 +50,47 @@ open class Analytics protected constructor(
         configuration.storageProvider.createStorage(this, configuration.application!!)
     }
 
+    @Volatile
     internal var userInfo: UserInfo = UserInfo.defaultState(storage)
+
+    private val userInfoLock = Any()
+
+    private val dataCollectionPersistMutex = Mutex()
 
     var enabled = true
         set(value) {
             field = value
             analyticsScope.launch(analyticsDispatcher) {
                 store.dispatch(System.ToggleEnabledAction(value), System::class)
+            }
+        }
+
+    /**
+     * Whether events are collected. While `false`, [process] drops every event at call time; the
+     * upload pipeline keeps running, so events tracked earlier still upload.
+     *
+     * Starts from the choice stored on this device, or from
+     * [Configuration.dataCollectionEnabledByDefault] when none is stored. Setting it stores the
+     * choice, so it survives restarts.
+     */
+    @InternalHightouchApi
+    @Volatile
+    var dataCollectionEnabled: Boolean =
+        storage.read(Storage.Constants.DataCollectionEnabled)?.toBooleanStrictOrNull()
+            ?: configuration.dataCollectionEnabledByDefault
+        set(value) {
+            field = value
+            analyticsScope.launch(fileIODispatcher) {
+                dataCollectionPersistMutex.withLock {
+                    try {
+                        val serialized = dataCollectionEnabled.toString()
+                        if (storage.read(Storage.Constants.DataCollectionEnabled) != serialized) {
+                            storage.write(Storage.Constants.DataCollectionEnabled, serialized)
+                        }
+                    } catch (e: Exception) {
+                        reportInternalError(e)
+                    }
+                }
             }
         }
 
@@ -165,6 +201,22 @@ open class Analytics protected constructor(
     }
 
     /**
+     * Track an internal SDK event even when [dataCollectionEnabled] is `false`. Still respects the
+     * [enabled] kill switch. Device-mode delivery is always restricted to [SegmentDestination] and
+     * `integrations` disables cloud-mode forwarding to third-party destinations.
+     */
+    @InternalHightouchApi
+    @JvmOverloads
+    fun trackBypassingDataCollection(
+        name: String,
+        properties: JsonObject = emptyJsonObject,
+        enrichment: EnrichmentClosure? = null
+    ) {
+        val event = TrackEvent(event = name, properties = properties)
+        processInternal(event, enrichment, bypassDataCollection = true)
+    }
+
+    /**
      * The track method is how you record any actions your users perform. Each action is known by a
      * name, like 'Purchased a T-Shirt'. You can also record properties specific to those actions.
      * For example a 'Purchased a Shirt' event might have properties like revenue or size.
@@ -221,6 +273,9 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(userId: String, traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
+        synchronized(userInfoLock) {
+            userInfo = userInfo.copy(userId = userId, traits = traits)
+        }
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.SetUserIdAndTraitsAction(userId, traits), UserInfo::class)
         }
@@ -295,6 +350,9 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
+        synchronized(userInfoLock) {
+            userInfo = userInfo.copy(traits = traits)
+        }
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.SetTraitsAction(traits), UserInfo::class)
         }
@@ -513,15 +571,28 @@ open class Analytics protected constructor(
     }
 
     fun process(event: BaseEvent, enrichment: EnrichmentClosure? = null) {
-        if (!enabled) return
+        processInternal(event, enrichment, bypassDataCollection = false)
+    }
 
+    private fun processInternal(
+        event: BaseEvent,
+        enrichment: EnrichmentClosure? = null,
+        bypassDataCollection: Boolean = false
+    ) {
+        if (!enabled) return
+        if (!dataCollectionEnabled && !bypassDataCollection) return
+
+        event.bypassDataCollection = bypassDataCollection
         event.applyBaseData(enrichment)
 
         log("applying base attributes on ${Thread.currentThread().name}")
         analyticsScope.launch(analyticsDispatcher) {
             event.applyBaseEventData(store)
             log("processing event on ${Thread.currentThread().name}")
-            timeline.process(event)
+            val processed = timeline.process(event)
+            if (bypassDataCollection && processed != null) {
+                flush()
+            }
         }
     }
 
@@ -586,7 +657,9 @@ open class Analytics protected constructor(
      */
     fun reset() {
         val newAnonymousId = UUID.randomUUID().toString()
-        userInfo = UserInfo(newAnonymousId, null, null)
+        synchronized(userInfoLock) {
+            userInfo = UserInfo(newAnonymousId, null, null)
+        }
 
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.ResetAction(newAnonymousId), UserInfo::class)

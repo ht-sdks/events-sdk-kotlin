@@ -13,27 +13,14 @@ class UserInfoPlugin : Plugin {
     override lateinit var analytics: Analytics
 
     override fun execute(event: BaseEvent): BaseEvent {
-
         if (event.startupIdentityCaptured) return event
+        if (event.type == EventType.Identify || event.type == EventType.Alias) return event
 
-        if (event.type == EventType.Identify) {
-
-            analytics.userInfo.userId = event.userId
-            analytics.userInfo.anonymousId = event.anonymousId
-            analytics.userInfo.traits = (event as IdentifyEvent).traits
-
-        } else if (event.type === EventType.Alias) {
-
-            analytics.userInfo.anonymousId = event.anonymousId
-        } else {
-
-            analytics.userInfo.userId?.let {
-                event.userId = analytics.userInfo.userId.toString()
-            }
-            analytics.userInfo.anonymousId?.let {
-                event.anonymousId = analytics.userInfo.anonymousId.toString()
-            }
+        val current = analytics.userInfo
+        current.userId?.let {
+            event.userId = it
         }
+        event.anonymousId = current.anonymousId
 
         return event
     }

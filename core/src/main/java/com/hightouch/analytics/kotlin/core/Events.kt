@@ -79,6 +79,9 @@ sealed class BaseEvent {
     @kotlinx.serialization.Transient
     internal var startupIdentityCaptured = false
 
+    @kotlinx.serialization.Transient
+    internal var bypassDataCollection = false
+
     var enrichment: EnrichmentClosure? = null
 
     companion object {
@@ -96,7 +99,14 @@ sealed class BaseEvent {
         val userInfo = store.currentState(UserInfo::class) ?: return
 
         this.anonymousId = userInfo.anonymousId
-        this.integrations = emptyJsonObject
+        this.integrations = if (bypassDataCollection) {
+            buildJsonObject {
+                put(ALL_INTEGRATIONS_KEY, false)
+                put("Segment.io", true)
+            }
+        } else {
+            emptyJsonObject
+        }
 
         if (this.userId.isBlank()) {
             // attach system userId if present
@@ -127,6 +137,7 @@ sealed class BaseEvent {
             userId = original.userId
             _metadata = original._metadata
             startupIdentityCaptured = original.startupIdentityCaptured
+            bypassDataCollection = original.bypassDataCollection
             enrichment = original.enrichment
         }
         @Suppress("UNCHECKED_CAST")

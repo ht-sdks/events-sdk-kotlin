@@ -97,6 +97,7 @@ class SegmentDestination: DestinationPlugin(), VersionedPlugin, Subscriber {
                     subscriber = this@SegmentDestination,
                     stateClazz = System::class,
                     initialState = true,
+                    queue = analyticsDispatcher,
                     handler = this@SegmentDestination::onEnableToggled
                 )
             }

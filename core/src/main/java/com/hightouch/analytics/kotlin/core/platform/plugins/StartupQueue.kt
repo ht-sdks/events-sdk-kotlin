@@ -2,6 +2,7 @@ package com.hightouch.analytics.kotlin.core.platform.plugins
 
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.BaseEvent
+import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.core.System
 import com.hightouch.analytics.kotlin.core.platform.Plugin
 import kotlinx.coroutines.launch
@@ -45,14 +46,24 @@ class StartupQueue : Plugin, Subscriber {
         null
     }
 
+    @OptIn(InternalHightouchApi::class)
     private fun runningUpdate(state: System) {
         val pending = synchronized(queuedEvents) {
             started = state.running
             if (!started || queuedEvents.isEmpty()) return
             queuedEvents.toList().also { queuedEvents.clear() }
         }
+        var replayedBypassEvent = false
         for (event in pending) {
-            if (analytics.enabled) analytics.timeline.process(event)
+            if (analytics.enabled && (analytics.dataCollectionEnabled || event.bypassDataCollection)) {
+                analytics.timeline.process(event)
+                if (event.bypassDataCollection) {
+                    replayedBypassEvent = true
+                }
+            }
+        }
+        if (replayedBypassEvent) {
+            analytics.flush()
         }
     }
 }

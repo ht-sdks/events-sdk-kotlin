@@ -44,27 +44,31 @@ class UserInfoPluginTests {
 
     @Test
     fun `Test Execute Identify`() {
-        var identifyEvent: IdentifyEvent = IdentifyEvent("MrUser", emptyJsonObject)
+        val identifyEvent = IdentifyEvent("MrUser", emptyJsonObject)
         identifyEvent.anonymousId = "MrAnonymous"
         val userInfoPlugin = UserInfoPlugin()
+        testAnalytics.userInfo = UserInfo("MrAnonBefore", "MrBefore", null)
         userInfoPlugin.setup(testAnalytics)
-        userInfoPlugin.execute(identifyEvent)
-        assertEquals("MrUser", testAnalytics.userInfo.userId)
-        assertEquals("MrAnonymous", testAnalytics.userInfo.anonymousId)
+        val result = userInfoPlugin.execute(identifyEvent) as IdentifyEvent
+        assertEquals("MrBefore", testAnalytics.userInfo.userId)
+        assertEquals("MrAnonBefore", testAnalytics.userInfo.anonymousId)
+        assertEquals("MrUser", result.userId)
+        assertEquals("MrAnonymous", result.anonymousId)
     }
 
 
     @Test
     fun `Test Execute Alias`() {
-        var aliasEvent: AliasEvent = AliasEvent("MrNewUser","MrPrevious")
+        val aliasEvent = AliasEvent("MrNewUser", "MrPrevious")
         aliasEvent.anonymousId = "MrAnonNew"
         val userInfoPlugin = UserInfoPlugin()
-        testAnalytics.userInfo.userId = "MrBefore"
-        testAnalytics.userInfo.anonymousId = "MrAnonBefore"
+        testAnalytics.userInfo = UserInfo("MrAnonBefore", "MrBefore", null)
         userInfoPlugin.setup(testAnalytics)
-        userInfoPlugin.execute(aliasEvent)
+        val result = userInfoPlugin.execute(aliasEvent) as AliasEvent
         assertEquals("MrBefore", testAnalytics.userInfo.userId)
-        assertEquals("MrAnonNew", testAnalytics.userInfo.anonymousId)
+        assertEquals("MrAnonBefore", testAnalytics.userInfo.anonymousId)
+        assertEquals("MrNewUser", result.userId)
+        assertEquals("MrAnonNew", result.anonymousId)
     }
 
     @Test

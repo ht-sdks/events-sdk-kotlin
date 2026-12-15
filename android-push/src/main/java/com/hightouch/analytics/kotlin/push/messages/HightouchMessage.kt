@@ -21,6 +21,19 @@ import kotlinx.serialization.json.contentOrNull
  * Dates are epoch milliseconds (`java.time` needs API 26).
  *
  * @property expiresAtMillis null means the message never expires.
+ * @property content The message body as untyped JSON, exactly as the server sent it.
+ * `content.elements` is a flat list with one entry per template field. Each entry has a `tag`
+ * (the field's tag in the template), an `elementType` (the field's type) and a value key that
+ * depends on the type: `text` for most types, `mediaUrl` for `Asset`, and `json` for `Json`.
+ * A `Json` element's `json` value is a parsed JSON object or array, never a string, so read it
+ * with `jsonObject` or `jsonArray`. The store does not keep the key order of JSON objects. Look
+ * elements up by `tag` and skip any `elementType` the app does not handle.
+ *
+ * Treat every tag as optional. A field with no value and no default has no element. A template
+ * can also group fields under a Boolean condition that is set per message. While the condition
+ * is on, the list holds an element for the condition (`elementType` `BooleanCondition`, `text`
+ * `"true"`) followed by one element for each of its fields. While it is off, the list holds
+ * neither the condition's element nor its fields' elements.
  * @property attributionId identifies this delivery of the message. It joins engagement events to
  * the `sent` row in the warehouse. Null for messages created before the server sent it, and for
  * ad-hoc messages.
