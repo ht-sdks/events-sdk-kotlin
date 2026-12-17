@@ -151,7 +151,7 @@ class HightouchMessagesActionsTest {
         assertNull(action["url"])
     }
 
-    // trackImpression / trackDismissed
+    // trackImpression / trackDismissed / trackConsumed
 
     @Test
     fun `trackImpression emits displayed on the in-app channel`() {
@@ -179,11 +179,24 @@ class HightouchMessagesActionsTest {
     }
 
     @Test
+    fun `trackConsumed emits consumed on the in-app channel`() {
+        initializeBoth(contextMessage("msg-1"))
+        HightouchMessages.trackConsumed("msg-1")
+
+        val props = engagementEvents().last()
+        assertEquals(CepEventTracking.MESSAGE_CONSUMED, props.str("provider_event_type"))
+        assertEquals("in_app", props.str("channel_type"))
+        assertEquals("msg-1", props.str("message_id"))
+        assertNull(props["action"])
+    }
+
+    @Test
     fun `tracking before HightouchPush is initialized sends nothing and does not crash`() {
         HightouchMessages.trackImpression("msg-1")
         HightouchMessages.trackClick("msg-1")
         HightouchMessages.trackClick("msg-1", "left-button")
         HightouchMessages.trackDismissed("msg-1")
+        HightouchMessages.trackConsumed("msg-1")
 
         assertTrue("no engagement event should fire while push is uninitialized", engagementEvents().isEmpty())
     }
@@ -201,6 +214,18 @@ class HightouchMessagesActionsTest {
         assertEquals("camp-1", props.str("campaignId"))
         assertEquals("run-1", props.str("campaignRunId"))
         assertEquals("msg-ctx-1", props.str("message_id"))
+    }
+
+    @Test
+    fun `a consumption carries per-message context although it deletes the message`() {
+        initializeBoth(contextMessage("msg-ctx-2"))
+
+        HightouchMessages.trackConsumed("msg-ctx-2")
+
+        val props = engagementEvents().first()
+        assertEquals(CepEventTracking.MESSAGE_CONSUMED, props.str("provider_event_type"))
+        assertEquals("exec-1", props.str("executionId"))
+        assertEquals("run-1", props.str("campaignRunId"))
     }
 
     @Test
@@ -285,6 +310,36 @@ class HightouchMessagesActionsTest {
         val events = engagementEvents()
         assertEquals(3, events.size)
         for (event in events) assertEquals("attr-explicit", event.str("attribution_id"))
+    }
+
+    @Test
+    fun `a consumption carries attribution_id from the cached message`() {
+        initializeBoth(contextMessage("msg-consume-attr", attributionId = "attr-1"))
+
+        HightouchMessages.trackConsumed("msg-consume-attr")
+
+        val props = engagementEvents().single()
+        assertEquals(CepEventTracking.MESSAGE_CONSUMED, props.str("provider_event_type"))
+        assertEquals("attr-1", props.str("attribution_id"))
+        assertNull("the id must appear once, as attribution_id", props["attributionId"])
+    }
+
+    @Test
+    fun `a consumption omits attribution_id when the message has none`() {
+        initializeBoth(contextMessage("msg-consume-no-attr"))
+
+        HightouchMessages.trackConsumed("msg-consume-no-attr")
+
+        assertNull(engagementEvents().single()["attribution_id"])
+    }
+
+    @Test
+    fun `an explicit attributionId wins over the cached message's on a consumption`() {
+        initializeBoth(contextMessage("msg-consume-override", attributionId = "attr-cached"))
+
+        HightouchMessages.trackConsumed("msg-consume-override", attributionId = "attr-explicit")
+
+        assertEquals("attr-explicit", engagementEvents().single().str("attribution_id"))
     }
 
     @Test

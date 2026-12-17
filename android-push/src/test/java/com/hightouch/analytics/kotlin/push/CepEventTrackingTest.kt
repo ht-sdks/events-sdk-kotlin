@@ -129,6 +129,7 @@ class CepEventTrackingTest {
         assertEquals("displayed", CepEventTracking.MESSAGE_DISPLAYED)
         assertEquals("clicked", CepEventTracking.MESSAGE_CLICKED)
         assertEquals("dismissed", CepEventTracking.MESSAGE_DISMISSED)
+        assertEquals("consumed", CepEventTracking.MESSAGE_CONSUMED)
     }
 
     @Test

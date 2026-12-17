@@ -35,6 +35,7 @@ internal object CepEventTracking {
     /** Deliberately not `opened`, which for push means the notification opened the app. */
     const val MESSAGE_CLICKED = "clicked"
     const val MESSAGE_DISMISSED = "dismissed"
+    const val MESSAGE_CONSUMED = "consumed"
 
     /** The channel an event belongs to. Sent as `channel_type`; also selects `_ht_cep_source`. */
     enum class Channel(val channelType: String, val source: String) {
