@@ -79,6 +79,36 @@ class HightouchMessageDecodingTest {
         assertEquals(message, decoded)
     }
 
+    // attributionId
+
+    @Test
+    fun `attributionId decodes from the top-level key and round trips through payloadData`() {
+        val message = message("""{"messageId":"msg_1","attributionId":"7b0f6a52-3c1e-4d55-9a3e-2f1d8c4b6e90"}""")
+
+        assertEquals("7b0f6a52-3c1e-4d55-9a3e-2f1d8c4b6e90", message.attributionId)
+        assertEquals(message, HightouchMessage.decode(message.payloadData()))
+        val reencoded = Json.parseToJsonElement(Json.encodeToString(HightouchMessage.serializer(), message))
+        assertEquals("7b0f6a52-3c1e-4d55-9a3e-2f1d8c4b6e90", reencoded.jsonObject["attributionId"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `attributionId absent empty or mistyped is null and not added to the payload`() {
+        val absent = message(fullPayloadString)
+        assertNull(absent.attributionId)
+        val reencoded = Json.parseToJsonElement(Json.encodeToString(HightouchMessage.serializer(), absent))
+        assertNull(reencoded.jsonObject["attributionId"])
+
+        assertNull(message("""{"messageId":"msg_1","attributionId":""}""").attributionId)
+        assertNull(message("""{"messageId":"msg_1","attributionId":42}""").attributionId)
+    }
+
+    @Test
+    fun `attributionId inside messageContext is not read as the top-level field`() {
+        val message = message("""{"messageId":"msg_1","messageContext":{"attributionId":"ctx-only"}}""")
+
+        assertNull(message.attributionId)
+    }
+
     // Unknown fields survive
 
     @Test

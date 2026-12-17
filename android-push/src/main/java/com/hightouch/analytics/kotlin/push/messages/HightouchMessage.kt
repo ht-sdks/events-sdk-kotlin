@@ -34,6 +34,9 @@ import kotlinx.serialization.json.contentOrNull
  * is on, the list holds an element for the condition (`elementType` `BooleanCondition`, `text`
  * `"true"`) followed by one element for each of its fields. While it is off, the list holds
  * neither the condition's element nor its fields' elements.
+ * @property attributionId identifies this delivery of the message. It joins engagement events to
+ * the `sent` row in the warehouse. Null for messages created before the server sent it, and for
+ * ad-hoc messages.
  */
 @Serializable(with = HightouchMessageSerializer::class)
 data class HightouchMessage(
@@ -50,9 +53,14 @@ data class HightouchMessage(
     val customValues: JsonElement? = null,
     val content: JsonElement? = null,
     val raw: JsonObject = JsonObject(emptyMap()),
+    val attributionId: String? = null,
 ) {
     internal val priorityRank: Int
         get() = priority.rank
+
+    /** The opaque bag echoed into engagement events. */
+    internal val messageContext: JsonObject?
+        get() = raw["messageContext"] as? JsonObject
 
     /** Encodes [raw] for persistence. Keys are sorted so equal messages produce equal bytes. */
     fun payloadData(): ByteArray {
@@ -86,6 +94,7 @@ data class HightouchMessage(
                 customValues = obj["customValues"],
                 content = obj["content"],
                 raw = obj,
+                attributionId = obj.string("attributionId")?.takeIf { it.isNotEmpty() },
             )
         }
 
