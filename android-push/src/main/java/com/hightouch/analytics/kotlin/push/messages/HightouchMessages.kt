@@ -461,7 +461,7 @@ object HightouchMessages {
 
     @JvmStatic
     @JvmOverloads
-    fun trackConsumed(messageId: String, completion: ((Boolean) -> Unit)? = null) {
+    fun trackConsumed(messageId: String, attributionId: String? = null, completion: ((Boolean) -> Unit)? = null) {
         val (store, owner) = currentStoreAndOwner() ?: return completeOnMain(completion, false)
         val cached = try {
             store.message(messageId, owner) != null
@@ -471,7 +471,7 @@ object HightouchMessages {
         }
         if (!cached) return completeOnMain(completion, false)
         if (consumptionLog()?.record(messageId, owner) != true) return completeOnMain(completion, false)
-        trackLifecycleEvent(CepEventTracking.MESSAGE_CONSUMED, messageId)
+        trackLifecycleEvent(CepEventTracking.MESSAGE_CONSUMED, messageId, attributionId = attributionId)
         ioScope.launch {
             val removed = try {
                 store.delete(messageId, owner)

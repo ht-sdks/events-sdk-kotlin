@@ -313,6 +313,36 @@ class HightouchMessagesActionsTest {
     }
 
     @Test
+    fun `a consumption carries attribution_id from the cached message`() {
+        initializeBoth(contextMessage("msg-consume-attr", attributionId = "attr-1"))
+
+        HightouchMessages.trackConsumed("msg-consume-attr")
+
+        val props = engagementEvents().single()
+        assertEquals(CepEventTracking.MESSAGE_CONSUMED, props.str("provider_event_type"))
+        assertEquals("attr-1", props.str("attribution_id"))
+        assertNull("the id must appear once, as attribution_id", props["attributionId"])
+    }
+
+    @Test
+    fun `a consumption omits attribution_id when the message has none`() {
+        initializeBoth(contextMessage("msg-consume-no-attr"))
+
+        HightouchMessages.trackConsumed("msg-consume-no-attr")
+
+        assertNull(engagementEvents().single()["attribution_id"])
+    }
+
+    @Test
+    fun `an explicit attributionId wins over the cached message's on a consumption`() {
+        initializeBoth(contextMessage("msg-consume-override", attributionId = "attr-cached"))
+
+        HightouchMessages.trackConsumed("msg-consume-override", attributionId = "attr-explicit")
+
+        assertEquals("attr-explicit", engagementEvents().single().str("attribution_id"))
+    }
+
+    @Test
     fun `an explicit attributionId is sent for a message that is not cached`() {
         initializePush()
 
