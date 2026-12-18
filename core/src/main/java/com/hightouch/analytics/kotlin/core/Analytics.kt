@@ -217,24 +217,6 @@ open class Analytics protected constructor(
     }
 
     /**
-     * Track an internal SDK event and flush once it has reached the destinations. Calling [track]
-     * then [flush] does not guarantee that: [track] processes the event asynchronously (and holds
-     * it until startup completes), so the flush can run first and leave the event for the next
-     * batch. Respects [enabled] and [dataCollectionEnabled] like [track].
-     */
-    @InternalHightouchApi
-    @JvmOverloads
-    fun trackAndFlush(
-        name: String,
-        properties: JsonObject = emptyJsonObject,
-        enrichment: EnrichmentClosure? = null
-    ) {
-        val event = TrackEvent(event = name, properties = properties)
-        event.flushAfterProcessing = true
-        process(event, enrichment)
-    }
-
-    /**
      * The track method is how you record any actions your users perform. Each action is known by a
      * name, like 'Purchased a T-Shirt'. You can also record properties specific to those actions.
      * For example a 'Purchased a Shirt' event might have properties like revenue or size.
@@ -608,7 +590,7 @@ open class Analytics protected constructor(
             event.applyBaseEventData(store)
             log("processing event on ${Thread.currentThread().name}")
             val processed = timeline.process(event)
-            if ((bypassDataCollection || event.flushAfterProcessing) && processed != null) {
+            if (bypassDataCollection && processed != null) {
                 flush()
             }
         }

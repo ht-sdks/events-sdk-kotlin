@@ -138,20 +138,20 @@ when notifications are enabled for the app, `denied` when they are not. Android 
 asked" from "said no", so a device on Android 13+ that has not answered the prompt yet reports
 `denied`. Hightouch does not send visible pushes to `denied` devices; silent pushes still go out.
 
-The SDK sends a new `registered` event when the value changes. It checks:
+When the permission changes, the SDK queues a `registered` event for the next analytics batch.
+It checks:
 
 - whenever an activity resumes, which includes the moment the permission dialog closes;
-- when a Hightouch push arrives, so a user who turned notifications off in Settings and has not
-  reopened the app is corrected after one push.
+- when a Hightouch push arrives, even if the user hasn't reopened the app since changing Settings.
 
-To report straight after your own permission request returns, call:
+To check as soon as your own permission request returns, call:
 
 ```kotlin
 HightouchPush.refreshNotificationPermission()
 ```
 
-It does nothing before `initialize` or before the FCM token is known, and sends nothing when the
-value has not changed.
+This does nothing before `initialize` or before the FCM token is known. It queues an event only
+if the permission changed or the token registration heartbeat is due. It doesn't force an upload.
 
 ## Host-app FirebaseMessagingService
 

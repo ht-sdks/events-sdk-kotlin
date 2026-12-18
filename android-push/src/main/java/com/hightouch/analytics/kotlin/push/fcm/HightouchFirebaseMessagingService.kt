@@ -54,8 +54,8 @@ class HightouchFirebaseMessagingService : FirebaseMessagingService() {
          * message thread for up to [HightouchMessagesTrigger.SELF_IMPOSED_DEADLINE_MILLIS] while the
          * command runs.
          *
-         * Every Hightouch push also re-checks the OS notification permission and reports a change,
-         * so a user who turned notifications off without reopening the app is corrected.
+         * Re-check permission on Hightouch pushes to detect changes made in Settings even if
+         * the user hasn't reopened the app.
          *
          * @return `true` if the message was a Hightouch push (the SDK claimed it); `false` if
          *   not — in which case the calling [FirebaseMessagingService] is expected to keep
@@ -67,12 +67,12 @@ class HightouchFirebaseMessagingService : FirebaseMessagingService() {
             // which a command-only push may omit. A push with an unrecognized verb falls through.
             val command = HTMessageCommand.parse(remoteMessage.data)
             if (command != null) {
-                HightouchPush.onPushReceived()
+                HightouchPush.refreshNotificationPermission()
                 HightouchMessagesTrigger.handle(command)
                 return true
             }
             val claimed = HightouchNotificationPresenter.handle(context, remoteMessage)
-            if (claimed) HightouchPush.onPushReceived()
+            if (claimed) HightouchPush.refreshNotificationPermission()
             return claimed
         }
     }

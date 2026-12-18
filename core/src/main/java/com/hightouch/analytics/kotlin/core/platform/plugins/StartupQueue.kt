@@ -53,16 +53,16 @@ class StartupQueue : Plugin, Subscriber {
             if (!started || queuedEvents.isEmpty()) return
             queuedEvents.toList().also { queuedEvents.clear() }
         }
-        var replayedFlushingEvent = false
+        var replayedBypassEvent = false
         for (event in pending) {
             if (analytics.enabled && (analytics.dataCollectionEnabled || event.bypassDataCollection)) {
                 analytics.timeline.process(event)
-                if (event.bypassDataCollection || event.flushAfterProcessing) {
-                    replayedFlushingEvent = true
+                if (event.bypassDataCollection) {
+                    replayedBypassEvent = true
                 }
             }
         }
-        if (replayedFlushingEvent) {
+        if (replayedBypassEvent) {
             analytics.flush()
         }
     }

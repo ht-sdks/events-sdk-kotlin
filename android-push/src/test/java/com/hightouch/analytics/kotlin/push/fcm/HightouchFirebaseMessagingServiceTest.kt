@@ -114,34 +114,34 @@ class HightouchFirebaseMessagingServiceTest {
     // MARK: - receive-time permission re-check
 
     @Test
-    fun `a Hightouch push after a permission flip uploads registered with an ordered flush`() {
+    fun `multiple Hightouch pushes track a permission change once without flushing`() {
         initializeWithToken()
         val events = captureTokenEvents()
         setNotificationsEnabled(false)
 
         val claimed = deliver("""{"messageId":"m-1"}""")
+        deliver("""{"messageId":"m-2"}""")
 
         assertTrue(claimed)
-        assertEquals(listOf("registered"), events.flushed.map { it["provider_event_type"]?.jsonPrimitive?.content })
-        assertEquals("denied", events.flushed.single()["os_notification_permission"]?.jsonPrimitive?.content)
-        assertTrue("the upload must not go through an unordered track() + flush()", events.tracked.isEmpty())
+        assertEquals("registered", events.single()["provider_event_type"]?.jsonPrimitive?.content)
+        assertEquals("denied", events.single()["os_notification_permission"]?.jsonPrimitive?.content)
         verify(exactly = 0) { analytics.flush() }
     }
 
     @Test
-    fun `a silent Hightouch push after a permission flip uploads registered with an ordered flush`() {
+    fun `a silent Hightouch push tracks a permission change without flushing`() {
         initializeWithToken()
         val events = captureTokenEvents()
         setNotificationsEnabled(false)
 
         deliver("""{"messageId":"m-1","isSilent":true}""")
 
-        assertEquals("denied", events.flushed.single()["os_notification_permission"]?.jsonPrimitive?.content)
-        assertTrue(events.tracked.isEmpty())
+        assertEquals("denied", events.single()["os_notification_permission"]?.jsonPrimitive?.content)
+        verify(exactly = 0) { analytics.flush() }
     }
 
     @Test
-    fun `a command push after a permission flip uploads registered with an ordered flush`() {
+    fun `a command push tracks a permission change`() {
         initializeWithToken()
         val events = captureTokenEvents()
         setNotificationsEnabled(false)
@@ -149,8 +149,7 @@ class HightouchFirebaseMessagingServiceTest {
         val claimed = deliver("""{"command":{"verb":"syncMessages"}}""")
 
         assertTrue(claimed)
-        assertEquals("denied", events.flushed.single()["os_notification_permission"]?.jsonPrimitive?.content)
-        assertTrue(events.tracked.isEmpty())
+        assertEquals("denied", events.single()["os_notification_permission"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -214,7 +213,6 @@ class HightouchFirebaseMessagingServiceTest {
 
         assertTrue(claimed)
         verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
-        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
     }
 
     private fun initializeWithToken() {
@@ -228,18 +226,11 @@ class HightouchFirebaseMessagingServiceTest {
             mockRemoteMessage(mapOf("hightouch" to hightouchJson)),
         )
 
-    private class TokenEvents {
-        val tracked = mutableListOf<JsonObject>()
-        val flushed = mutableListOf<JsonObject>()
-        fun isEmpty() = tracked.isEmpty() && flushed.isEmpty()
-    }
-
-    /** Collects the token events sent from here on, split by whether they flush once processed. */
-    private fun captureTokenEvents(): TokenEvents {
+    /** Collects the token events tracked from here on. */
+    private fun captureTokenEvents(): List<JsonObject> {
         clearMocks(analytics, answers = false)
-        val events = TokenEvents()
-        every { analytics.track("CEP Push Token Events", capture(events.tracked), any()) } returns Unit
-        every { analytics.trackAndFlush("CEP Push Token Events", capture(events.flushed), any()) } returns Unit
+        val events = mutableListOf<JsonObject>()
+        every { analytics.track("CEP Push Token Events", capture(events), any()) } returns Unit
         return events
     }
 

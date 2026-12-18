@@ -282,11 +282,10 @@ object HightouchPush {
      * event would be dropped, and these checks run on every activity resume. A rotated token is
      * still registered so it is stored locally. Turning collection back on registers it again.
      *
-     * @param flush upload the event as soon as it is processed (see [onPushReceived]).
      * @return whether the token was registered.
      */
     @Synchronized
-    internal fun registerIfDue(token: String, flush: Boolean = false): Boolean {
+    internal fun registerIfDue(token: String): Boolean {
         val prefs = _prefs ?: return false
         val analytics = _analytics ?: return false
         if ((!analytics.enabled || !analytics.dataCollectionEnabled) && token == prefs.token) {
@@ -304,7 +303,7 @@ object HightouchPush {
                     prefs.lastReportedNotificationPermission,
             )
         ) {
-            registerToken(token, flush)
+            register(token)
             return true
         }
         return false
@@ -345,11 +344,6 @@ object HightouchPush {
     @JvmStatic
     @Synchronized
     fun register(token: String) {
-        registerToken(token, flush = false)
-    }
-
-    @Synchronized
-    private fun registerToken(token: String, flush: Boolean) {
         val prefs = _prefs ?: error("[HightouchPush] Call initialize() before register().")
         val analytics = analyticsOrError()
         val permission = currentNotificationPermission()
@@ -370,7 +364,6 @@ object HightouchPush {
             enrichment = { event ->
                 event?.also { e -> e.userId = capturedUserId.orEmpty() }
             },
-            flush = flush,
         )
         if (analytics.enabled && analytics.dataCollectionEnabled) {
             prefs.lastUploadedAtMillis = System.currentTimeMillis()
@@ -525,9 +518,8 @@ object HightouchPush {
     }
 
     /**
-     * Report the OS notification permission now if it changed since the last report. Call it
-     * right after your app's own `POST_NOTIFICATIONS` request returns, so Hightouch learns the
-     * answer without waiting for the next activity resume.
+     * Check the OS notification permission and queue any change for the next analytics batch.
+     * Call this after your app's `POST_NOTIFICATIONS` request returns to check before the next resume.
      *
      * Sends a `"registered"` token event only when the permission changed or the re-upload
      * heartbeat is due. Does nothing before [initialize] or before an FCM token is stored.
@@ -537,20 +529,6 @@ object HightouchPush {
     fun refreshNotificationPermission() {
         val token = _prefs?.token ?: return
         registerIfDue(token)
-    }
-
-    /**
-     * Receive-time re-check, called by [HightouchFirebaseMessagingService] for every Hightouch
-     * push. A user who turned notifications off in Settings and never reopens the app is corrected
-     * here, after one push. An upload is flushed as soon as the event is processed, since a
-     * process started for the push may not live long; if it dies before the request completes,
-     * an event already written to storage goes out on the next launch. Does nothing when the SDK
-     * is not initialized, e.g. in a cold-started process whose host app initializes it later.
-     */
-    @Synchronized
-    internal fun onPushReceived() {
-        val token = _prefs?.token ?: return
-        registerIfDue(token, flush = true)
     }
 
     /**

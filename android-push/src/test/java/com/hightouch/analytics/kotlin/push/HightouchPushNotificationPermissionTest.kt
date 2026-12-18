@@ -342,12 +342,10 @@ class HightouchPushNotificationPermissionTest {
 
         setNotificationsEnabled(false)
         HightouchPush.refreshNotificationPermission()
-        HightouchPush.onPushReceived()
         Robolectric.buildActivity(Activity::class.java).setup()
 
         assertFalse(HightouchPush.registerIfDue("fcm-token"))
         verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
-        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
         assertEquals(stampBefore, PushPreferences(context).lastUploadedAtMillis)
         assertEquals("authorized", PushPreferences(context).lastReportedNotificationPermission)
     }
@@ -367,7 +365,7 @@ class HightouchPushNotificationPermissionTest {
     }
 
     @Test
-    fun `while analytics is disabled, resumes and pushes register nothing for an unchanged token`() {
+    fun `while analytics is disabled, resumes register nothing for an unchanged token`() {
         initialize()
         HightouchPush.register("fcm-token")
         val stampBefore = PushPreferences(context).lastUploadedAtMillis
@@ -378,11 +376,9 @@ class HightouchPushNotificationPermissionTest {
         setNotificationsEnabled(false)
         val activity = Robolectric.buildActivity(Activity::class.java).setup()
         activity.pause().resume()
-        HightouchPush.onPushReceived()
 
         assertFalse(HightouchPush.registerIfDue("fcm-token"))
         verify(exactly = 0) { analytics.track(any<String>(), any<JsonObject>(), any()) }
-        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
         assertEquals(stampBefore, PushPreferences(context).lastUploadedAtMillis)
         assertEquals("authorized", PushPreferences(context).lastReportedNotificationPermission)
 
@@ -403,35 +399,6 @@ class HightouchPushNotificationPermissionTest {
         assertEquals("fcm-token-2", PushPreferences(context).token)
         assertEquals(0L, PushPreferences(context).lastUploadedAtMillis)
         assertNull(PushPreferences(context).lastReportedNotificationPermission)
-    }
-
-    // MARK: - receive-time re-check
-
-    @Test
-    fun `onPushReceived before initialize does nothing`() {
-        PushPreferences(context).token = "fcm-token"
-
-        HightouchPush.onPushReceived()
-
-        verify(exactly = 0) { analytics.trackAndFlush(any(), any(), any()) }
-    }
-
-    @Test
-    fun `onPushReceived uploads a flip through trackAndFlush only`() {
-        initialize()
-        HightouchPush.register("fcm-token")
-        val flushed = mutableListOf<JsonObject>()
-        every { analytics.trackAndFlush("CEP Push Token Events", capture(flushed), any()) } returns Unit
-        clearMocks(analytics, answers = false)
-        tokenEvents.clear()
-        setNotificationsEnabled(false)
-
-        HightouchPush.onPushReceived()
-        HightouchPush.onPushReceived()
-
-        assertEquals(listOf("denied"), flushed.map(::permissionOf))
-        assertTrue(tokenEvents.isEmpty())
-        verify(exactly = 0) { analytics.flush() }
     }
 
     private fun initialize() {
