@@ -64,10 +64,13 @@ class HightouchFirebaseMessagingService : FirebaseMessagingService() {
             // which a command-only push may omit. A push with an unrecognized verb falls through.
             val command = HTMessageCommand.parse(remoteMessage.data)
             if (command != null) {
+                HightouchPush.refreshNotificationPermission()
                 HightouchMessagesTrigger.handle(command)
                 return true
             }
-            return HightouchNotificationPresenter.handle(context, remoteMessage)
+            val claimed = HightouchNotificationPresenter.handle(context, remoteMessage)
+            if (claimed) HightouchPush.refreshNotificationPermission()
+            return claimed
         }
     }
 }
