@@ -54,9 +54,6 @@ class HightouchFirebaseMessagingService : FirebaseMessagingService() {
          * message thread for up to [HightouchMessagesTrigger.SELF_IMPOSED_DEADLINE_MILLIS] while the
          * command runs.
          *
-         * Re-check permission on Hightouch pushes to detect changes made in Settings even if
-         * the user hasn't reopened the app.
-         *
          * @return `true` if the message was a Hightouch push (the SDK claimed it); `false` if
          *   not — in which case the calling [FirebaseMessagingService] is expected to keep
          *   handling the message itself (display its own notification, etc.).

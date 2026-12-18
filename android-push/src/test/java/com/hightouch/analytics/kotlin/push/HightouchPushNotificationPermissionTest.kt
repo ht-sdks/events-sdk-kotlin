@@ -52,8 +52,6 @@ class HightouchPushNotificationPermissionTest {
         PushPreferences(context).clear()
     }
 
-    // MARK: - stamping
-
     @Test
     fun `registered carries authorized when notifications are enabled`() {
         setNotificationsEnabled(true)
@@ -132,8 +130,6 @@ class HightouchPushNotificationPermissionTest {
         assertEquals("authorized", permissionOf(tokenEvents.single()))
         assertEquals("authorized", PushPreferences(context).lastReportedNotificationPermission)
     }
-
-    // MARK: - upload gate
 
     @Test
     fun `shouldUploadToken uploads when only the permission changed`() {
@@ -229,8 +225,6 @@ class HightouchPushNotificationPermissionTest {
         assertNull(PushPreferences(context).lastReportedNotificationPermission)
     }
 
-    // MARK: - refreshNotificationPermission
-
     @Test
     fun `refreshNotificationPermission before initialize does nothing`() {
         PushPreferences(context).token = "fcm-token"
@@ -267,8 +261,6 @@ class HightouchPushNotificationPermissionTest {
         assertEquals(listOf("denied", "authorized"), tokenEvents.map(::permissionOf))
         assertEquals(listOf("registered", "registered"), tokenEvents.map(::providerEventType))
     }
-
-    // MARK: - activity resume
 
     @Test
     fun `initialize registers the activity resume check and reset removes it`() {
@@ -329,8 +321,6 @@ class HightouchPushNotificationPermissionTest {
 
         assertFalse(HightouchPush.hasActivityResumeCheck)
     }
-
-    // MARK: - collection off or analytics disabled after a registration
 
     @Test
     fun `opting out after a registration uploads nothing when the permission flips`() {
@@ -420,7 +410,6 @@ class HightouchPushNotificationPermissionTest {
     private fun providerEventType(properties: JsonObject): String? =
         properties["provider_event_type"]?.jsonPrimitive?.content
 
-    /** A context whose application context is itself, so it is never an [android.app.Application]. */
     private class NonApplicationContext(base: Context) : ContextWrapper(base) {
         override fun getApplicationContext(): Context = this
     }

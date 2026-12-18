@@ -32,10 +32,6 @@ internal class PushPreferences(context: Context) {
             prefs.edit().putLong(KEY_LAST_UPLOADED_AT, value).apply()
         }
 
-    /**
-     * The [OsNotificationPermission.wireValue] carried by the last token upload, or null if no
-     * upload has reported one. A difference from the current OS state triggers a re-upload.
-     */
     var lastReportedNotificationPermission: String?
         get() = prefs.getString(KEY_LAST_REPORTED_NOTIFICATION_PERMISSION, null)
         set(value) {

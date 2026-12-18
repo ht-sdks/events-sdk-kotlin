@@ -111,8 +111,6 @@ class HightouchFirebaseMessagingServiceTest {
         assertFalse(claimed)
     }
 
-    // MARK: - receive-time permission re-check
-
     @Test
     fun `multiple Hightouch pushes track a permission change once without flushing`() {
         initializeWithToken()
@@ -226,7 +224,6 @@ class HightouchFirebaseMessagingServiceTest {
             mockRemoteMessage(mapOf("hightouch" to hightouchJson)),
         )
 
-    /** Collects the token events tracked from here on. */
     private fun captureTokenEvents(): List<JsonObject> {
         clearMocks(analytics, answers = false)
         val events = mutableListOf<JsonObject>()

@@ -41,10 +41,6 @@ import kotlinx.serialization.json.put
  *   4. On logout, host app calls [logout]. The SDK fires `"CEP Push Token Events"` with
  *      `provider_event_type = "disabled"` and resets analytics state.
  *
- * Both token events carry the OS notification permission. A change in it is re-reported as a
- * `"registered"` event on activity resume, on a received Hightouch push, and on
- * [refreshNotificationPermission].
- *
  * Thread safety: state mutations are synchronized at the entry-point boundary. Identify does a
  * compound read-check-write on the current user id; the synchronization covers that sequence.
  */
@@ -168,16 +164,7 @@ object HightouchPush {
         config.messages?.let { HightouchMessages.initialize(analytics, appContext, it) }
     }
 
-    /**
-     * Re-check the notification permission on every activity resume. The Android 13+ permission
-     * dialog pauses and resumes the activity without stopping it, so the [ProcessLifecycleOwner]
-     * `onStart` heartbeat does not fire when the user answers it; resume does. The check only
-     * uploads when the permission changed or the heartbeat is due.
-     *
-     * Idempotent, like [registerForegroundHeartbeat]. A context that is not an [Application]
-     * (only possible with a custom [Analytics] configuration) skips the hook; the other re-check
-     * paths still run.
-     */
+    // The Android 13+ permission dialog pauses the activity without triggering a new process onStart.
     private fun registerActivityResumeCheck(appContext: Context) {
         if (_activityResumeCallbacks != null) return
         val application = appContext as? Application ?: run {
@@ -270,24 +257,12 @@ object HightouchPush {
         registerIfDue(token)
     }
 
-    /**
-     * Atomically decide (via [shouldUploadToken]) and, if due, [register] the token.
-     *
-     * Synchronized so the check-and-upload is a single critical section. [initialize]'s direct
-     * fetch, the foreground observer and the activity resume check can all run on the same launch;
-     * without atomicity they could observe a stale state and upload, firing a duplicate
-     * "registered".
-     *
-     * While analytics is disabled or data collection is off, an unchanged token is skipped: the
-     * event would be dropped, and these checks run on every activity resume. A rotated token is
-     * still registered so it is stored locally. Turning collection back on registers it again.
-     *
-     * @return whether the token was registered.
-     */
+    // Token fetches and activity resumes can race, so check and register under the same lock.
     @Synchronized
     internal fun registerIfDue(token: String): Boolean {
         val prefs = _prefs ?: return false
         val analytics = _analytics ?: return false
+        // Keep rotated tokens locally even when collection is off.
         if ((!analytics.enabled || !analytics.dataCollectionEnabled) && token == prefs.token) {
             return false
         }
@@ -309,15 +284,7 @@ object HightouchPush {
         return false
     }
 
-    /**
-     * Whether a cold-start token fetch should re-upload (fire a "registered" event). True when the
-     * token changed since the last upload, when the OS notification permission differs from the
-     * last reported one (including when none was reported yet), or when the heartbeat interval has
-     * elapsed since the last upload.
-     * A [lastUploadedAtMillis] of `0` (never uploaded) always uploads. A stamp in the future
-     * (wall clock moved backwards since it was written) also uploads — otherwise the heartbeat
-     * would stay suppressed until real time caught up to the bad stamp.
-     */
+    // A backwards clock change must not suppress the heartbeat until the clock catches up.
     @VisibleForTesting
     internal fun shouldUploadToken(
         incomingToken: String,
@@ -337,9 +304,8 @@ object HightouchPush {
      * a token via `onNewToken`, and by [identify] on user switch.
      *
      * Persists the token, attaches it to all subsequent events via `context.device.token`, and
-     * fires the `"CEP Push Token Events"` event with `provider_event_type = "registered"` and the
-     * current OS notification permission. A new token for an identified user also flushes that
-     * event and syncs messages, as [identify] does.
+     * fires the `"CEP Push Token Events"` event with `provider_event_type = "registered"`. A new
+     * token for an identified user also flushes that event and syncs messages, as [identify] does.
      */
     @JvmStatic
     @Synchronized
@@ -369,9 +335,7 @@ object HightouchPush {
             prefs.lastUploadedAtMillis = System.currentTimeMillis()
             prefs.lastReportedNotificationPermission = permission?.wireValue
         } else {
-            // process() silently drops events while analytics is disabled or data collection is
-            // off. Clear the stamps so the next heartbeat retries the upload instead of treating
-            // the drop as a success.
+            // Retry on the next heartbeat because analytics dropped the event.
             prefs.lastUploadedAtMillis = 0L
             prefs.lastReportedNotificationPermission = null
         }
@@ -518,11 +482,8 @@ object HightouchPush {
     }
 
     /**
-     * Check the OS notification permission and queue any change for the next analytics batch.
-     * Call this after your app's `POST_NOTIFICATIONS` request returns to check before the next resume.
-     *
-     * Sends a `"registered"` token event only when the permission changed or the re-upload
-     * heartbeat is due. Does nothing before [initialize] or before an FCM token is stored.
+     * Queues a registration if permission changed or the heartbeat is due.
+     * Does nothing before [initialize] or without an FCM token.
      */
     @JvmStatic
     @Synchronized
@@ -617,7 +578,6 @@ object HightouchPush {
     internal val hasForegroundHeartbeatObserver: Boolean
         @Synchronized get() = _lifecycleObserver != null
 
-    /** True once the activity resume permission check has been registered. */
     @VisibleForTesting
     internal val hasActivityResumeCheck: Boolean
         @Synchronized get() = _activityResumeCallbacks != null
