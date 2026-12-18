@@ -8,6 +8,7 @@ import android.os.Looper
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.Configuration
 import com.hightouch.analytics.kotlin.core.platform.plugins.DeviceToken
+import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import com.hightouch.analytics.kotlin.push.messages.internal.MessagesTransport
 import com.hightouch.analytics.kotlin.push.messages.internal.MessagesTransportResponse
 import io.mockk.every
@@ -39,6 +40,7 @@ internal fun messagesAnalytics(
         every { it.enabled } returns true
         every { it.dataCollectionEnabled } returns true
         every { it.find(DeviceToken::class) } returns null
+        every { it.find(DeviceIdPlugin::class) } returns null
     }
 }
 

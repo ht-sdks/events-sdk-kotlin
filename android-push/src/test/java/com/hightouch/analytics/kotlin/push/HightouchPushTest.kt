@@ -5,6 +5,7 @@ package com.hightouch.analytics.kotlin.push
 import android.content.Context
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import androidx.test.core.app.ApplicationProvider
+import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.core.Analytics
@@ -934,6 +935,7 @@ class HightouchPushTest {
             // with ClassCastException under Robolectric's separate classloader. Force null so
             // setDeviceToken takes the create-and-add branch instead.
             every { it.find(DeviceToken::class) } returns null
+            every { it.find(DeviceIdPlugin::class) } returns null
         }
     }
 }
