@@ -20,10 +20,9 @@ import kotlinx.serialization.json.contentOrNull
  */
 internal data class HTMessageCommand(
     val verb: Verb,
-    /** `hightouch.messageId`, used only to attribute the `delivered` event. */
+    /** `hightouch.messageId`. */
     val pushMessageId: String?,
-    // Advisory only: logged on the `delivered` event, never used to decide what is stored or to
-    // skip a fetch. Background pushes can be dropped, so only a full refresh converges.
+    // These hints are advisory. Background pushes can be dropped, so only a full refresh converges.
     val reason: String?,
     val messageIds: List<String>?,
     val locationIds: List<String>?,

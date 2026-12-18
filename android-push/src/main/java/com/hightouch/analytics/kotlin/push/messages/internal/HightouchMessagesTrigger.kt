@@ -3,18 +3,12 @@ package com.hightouch.analytics.kotlin.push.messages.internal
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.hightouch.analytics.kotlin.core.reportInternalError
-import com.hightouch.analytics.kotlin.push.CepEventTracking
 import com.hightouch.analytics.kotlin.push.HightouchPush
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.push.messages.HightouchSyncOutcome
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 /**
  * A ghost-push command arrived, but `HightouchPushConfig.messages` isn't set. The server only sends
@@ -43,9 +37,8 @@ internal object HightouchMessagesTrigger {
 
     /**
      * FCM allows `onMessageReceived` about 20 seconds before the process may be stopped (iOS allows
-     * ~30s and the Swift SDK stops at 20). Half of FCM's budget leaves room for the `delivered`
-     * event and its flush after the deadline, and for any other work the host does in the same
-     * callback.
+     * ~30s and the Swift SDK stops at 20). Half of FCM's budget leaves room for other work
+     * the host does in the same callback.
      */
     const val SELF_IMPOSED_DEADLINE_MILLIS = 10_000L
 
@@ -55,10 +48,6 @@ internal object HightouchMessagesTrigger {
      */
     enum class Result { NEW_DATA, NO_DATA, FAILED }
 
-    /**
-     * Runs [command], tracking and flushing a `delivered` event once it finishes or the deadline
-     * passes, whichever comes first.
-     */
     fun handle(command: HTMessageCommand) {
         handle(
             command,
@@ -72,7 +61,7 @@ internal object HightouchMessagesTrigger {
 
     /**
      * [handle] with its collaborators injected. Calls [completion] exactly once, on the calling
-     * thread, after the `delivered` event is flushed; [sync] calls back on any thread.
+     * thread. [sync] calls back on any thread.
      */
     @VisibleForTesting
     fun handle(
@@ -102,16 +91,10 @@ internal object HightouchMessagesTrigger {
             return
         }
 
-        val completer = TriggerCompletion(
-            completion = completion,
-            emitDelivered = { emitDeliveredEvent(command, it) },
-            flush = { HightouchPush.cepAnalytics?.flush() },
-        )
-
-        val outcome = AtomicReference<Pair<Result, Int>>()
+        val outcome = AtomicReference<Result>()
         val finished = CountDownLatch(1)
-        execute(command, sync) { result, messageCount ->
-            outcome.set(result to messageCount)
+        execute(command, sync) { result ->
+            outcome.set(result)
             finished.countDown()
         }
 
@@ -127,11 +110,10 @@ internal object HightouchMessagesTrigger {
             false
         }
         if (inTime) {
-            val (result, messageCount) = outcome.get()
-            completer.complete(result, messageCount)
+            completion(outcome.get())
         } else {
             Log.w(TAG, "'$verb' command did not finish within ${deadlineMillis}ms; reporting no data.")
-            completer.complete(Result.NO_DATA, 0)
+            completion(Result.NO_DATA)
         }
     }
 
@@ -142,61 +124,16 @@ internal object HightouchMessagesTrigger {
     private fun execute(
         command: HTMessageCommand,
         sync: (HTMessageCommand, (HightouchSyncOutcome) -> Unit) -> Unit,
-        onResult: (Result, Int) -> Unit,
+        onResult: (Result) -> Unit,
     ) {
         when (command.verb) {
             HTMessageCommand.Verb.SYNC_MESSAGES -> sync(command) { outcome ->
                 when (outcome) {
-                    is HightouchSyncOutcome.Changed -> onResult(Result.NEW_DATA, outcome.messageCount)
-                    HightouchSyncOutcome.Unchanged -> onResult(Result.NO_DATA, 0)
-                    is HightouchSyncOutcome.Failed -> onResult(Result.FAILED, 0)
+                    is HightouchSyncOutcome.Changed -> onResult(Result.NEW_DATA)
+                    HightouchSyncOutcome.Unchanged -> onResult(Result.NO_DATA)
+                    is HightouchSyncOutcome.Failed -> onResult(Result.FAILED)
                 }
             }
         }
-    }
-
-    private fun emitDeliveredEvent(command: HTMessageCommand, messageCount: Int) {
-        val properties = buildJsonObject {
-            put("provider_event_type", CepEventTracking.PUSH_DELIVERED)
-            put("sync_reason", command.verb.wireValue)
-            put("message_count", messageCount)
-            // Absent hints are omitted rather than sent as JSON null.
-            command.pushMessageId?.let { put("push_message_id", it) }
-            command.reason?.let { put("reason", it) }
-            command.messageIds?.let { ids -> put("message_ids", buildJsonArray { for (id in ids) add(JsonPrimitive(id)) }) }
-            command.locationIds?.let { ids -> put("location_ids", buildJsonArray { for (id in ids) add(JsonPrimitive(id)) }) }
-            command.syncToken?.let { put("sync_token", it) }
-        }
-        CepEventTracking.track(
-            name = CepEventTracking.ENGAGEMENT_EVENTS,
-            properties = properties,
-            messageContext = command.messageContext,
-            channel = DELIVERED_CHANNEL,
-        )
-    }
-
-    /** Same channel as iOS, which tracks command deliveries as push events. */
-    private val DELIVERED_CHANNEL = CepEventTracking.Channel.PUSH
-}
-
-/**
- * Ensures the completion runs once, whether the command finishes or the deadline fires first
- * (the late result is dropped). Whichever path wins also emits the `delivered` event and flushes
- * it before completing, so it isn't left queued in a process that may be frozen as soon as
- * `onMessageReceived` returns. iOS skips the flush in the foreground because the app-background
- * flush covers it; Android has no such hook, so it always flushes.
- */
-private class TriggerCompletion(
-    private val completion: (HightouchMessagesTrigger.Result) -> Unit,
-    private val emitDelivered: (Int) -> Unit,
-    private val flush: () -> Unit,
-) {
-    private val completed = AtomicBoolean(false)
-
-    fun complete(result: HightouchMessagesTrigger.Result, messageCount: Int) {
-        if (!completed.compareAndSet(false, true)) return
-        emitDelivered(messageCount)
-        flush()
-        completion(result)
     }
 }
