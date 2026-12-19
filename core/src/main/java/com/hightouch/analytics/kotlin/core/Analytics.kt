@@ -273,14 +273,14 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(userId: String, traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
-        synchronized(userInfoLock) {
+        val identity = synchronized(userInfoLock) {
             userInfo = userInfo.copy(userId = userId, traits = traits)
+            userInfo
         }
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.SetUserIdAndTraitsAction(userId, traits), UserInfo::class)
         }
-        val event = IdentifyEvent(userId = userId, traits = traits)
-        process(event, enrichment)
+        processInternal(IdentifyEvent(userId, traits), enrichment, identity = identity)
     }
 
     /**
@@ -350,17 +350,14 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
-        synchronized(userInfoLock) {
+        val identity = synchronized(userInfoLock) {
             userInfo = userInfo.copy(traits = traits)
+            userInfo
         }
         analyticsScope.launch(analyticsDispatcher) {
             store.dispatch(UserInfo.SetTraitsAction(traits), UserInfo::class)
         }
-        val event = IdentifyEvent(
-            userId = "", // using "" for userId, which will get filled down the pipe
-            traits = traits
-        )
-        process(event, enrichment)
+        processInternal(IdentifyEvent(identity.userId.orEmpty(), traits), enrichment, identity = identity)
     }
 
     /**
@@ -553,21 +550,16 @@ open class Analytics protected constructor(
      * @see <a href="https://segment.com/docs/tracking-api/alias/">Alias Documentation</a>
      */
     fun alias(newId: String, enrichment: EnrichmentClosure? = null) {
-        analyticsScope.launch(analyticsDispatcher) {
-            val curUserInfo = store.currentState(UserInfo::class)
-            if (curUserInfo != null) {
-                val event = AliasEvent(
-                    userId = newId,
-                    previousId = curUserInfo.userId ?: curUserInfo.anonymousId
-                )
-                launch {
-                    store.dispatch(UserInfo.SetUserIdAction(newId), UserInfo::class)
-                }
-                process(event, enrichment)
-            } else {
-                log("failed to fetch current UserInfo state")
-            }
+        val previous = synchronized(userInfoLock) {
+            val current = userInfo
+            userInfo = current.copy(userId = newId)
+            current
         }
+        analyticsScope.launch(analyticsDispatcher) {
+            store.dispatch(UserInfo.SetUserIdAction(newId), UserInfo::class)
+        }
+        val event = AliasEvent(userId = newId, previousId = previous.userId ?: previous.anonymousId)
+        processInternal(event, enrichment, identity = previous)
     }
 
     fun process(event: BaseEvent, enrichment: EnrichmentClosure? = null) {
@@ -577,17 +569,26 @@ open class Analytics protected constructor(
     private fun processInternal(
         event: BaseEvent,
         enrichment: EnrichmentClosure? = null,
-        bypassDataCollection: Boolean = false
+        bypassDataCollection: Boolean = false,
+        identity: UserInfo = userInfo
     ) {
         if (!enabled) return
         if (!dataCollectionEnabled && !bypassDataCollection) return
 
         event.bypassDataCollection = bypassDataCollection
-        event.applyBaseData(enrichment)
+        // Capture both IDs before dispatch. The worker may run after a reset or another login.
+        event.applyBaseData(enrichment, identity)
 
         log("applying base attributes on ${Thread.currentThread().name}")
         analyticsScope.launch(analyticsDispatcher) {
-            event.applyBaseEventData(store)
+            // A traits-only identify can inherit an ID set directly on the public store.
+            // Discard that lookup if the SDK identity changed while the event was queued.
+            if (event is IdentifyEvent && event.userId.isEmpty()) {
+                val stored = store.currentState(UserInfo::class)
+                if (userInfo === identity && stored?.anonymousId == identity.anonymousId) {
+                    event.userId = stored.userId.orEmpty()
+                }
+            }
             log("processing event on ${Thread.currentThread().name}")
             val processed = timeline.process(event)
             if (bypassDataCollection && processed != null) {

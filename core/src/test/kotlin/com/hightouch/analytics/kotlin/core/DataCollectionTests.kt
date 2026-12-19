@@ -215,6 +215,78 @@ class DataCollectionTests {
     }
 
     @Test
+    fun `queued tracks keep the identity from each call across logout and login`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val uploaded = mutableListOf<String>()
+        val config = Configuration(
+            writeKey = WRITE_KEY,
+            application = "Test",
+            flushInterval = 0,
+            requestFactory = capturingRequestFactory(uploaded),
+        )
+        val analytics = testAnalytics(config, scope, dispatcher)
+        scope.advanceUntilIdle()
+        analytics.identify("alice")
+        scope.advanceUntilIdle()
+        val aliceId = analytics.anonymousId()
+
+        // Hold the worker until after both identity transitions.
+        analytics.track("before logout")
+        analytics.reset()
+        val loggedOutId = analytics.anonymousId()
+        analytics.track("logged out")
+        analytics.identify(buildJsonObject { put("plan", "free") })
+        analytics.identify("bob")
+        analytics.track("after login")
+        scope.advanceUntilIdle()
+        analytics.flush()
+        scope.advanceUntilIdle()
+
+        val events = uploaded.flatMap { Json.parseToJsonElement(it).jsonObject.getValue("batch").jsonArray }
+            .map { it.jsonObject }
+        val tracks = events.filter { it.getValue("type").jsonPrimitive.content == "track" }
+            .associate { event ->
+                event.getValue("event").jsonPrimitive.content to
+                    (event["userId"]?.jsonPrimitive?.content to event.getValue("anonymousId").jsonPrimitive.content)
+            }
+        assertNotEquals(aliceId, loggedOutId)
+        assertEquals("alice" to aliceId, tracks["before logout"])
+        assertEquals(null to loggedOutId, tracks["logged out"])
+        assertEquals("bob" to loggedOutId, tracks["after login"])
+
+        val traitsOnly = events.single { it["traits"]?.jsonObject?.containsKey("plan") == true }
+        assertFalse("userId" in traitsOnly)
+        assertEquals(loggedOutId, traitsOnly.getValue("anonymousId").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `queued alias and traits use the identity from each call`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val config = Configuration(writeKey = WRITE_KEY, application = "Test", autoAddSegmentDestination = false)
+        val analytics = testAnalytics(config, scope, dispatcher)
+        analytics.add(TestRunPlugin { it?.let(processedEvents::add) })
+        scope.advanceUntilIdle()
+
+        val originalId = analytics.anonymousId()
+        analytics.identify("alice")
+        analytics.alias("alice-new")
+        analytics.identify(buildJsonObject { put("plan", "pro") })
+        analytics.track("renamed")
+        analytics.reset()
+        scope.advanceUntilIdle()
+
+        val alias = processedEvents.filterIsInstance<AliasEvent>().single()
+        assertEquals("alice", alias.previousId)
+        assertEquals("alice-new", alias.userId)
+        assertEquals(listOf("alice", "alice-new"), processedEvents.filterIsInstance<IdentifyEvent>().map { it.userId })
+        assertEquals("alice-new", processedEvents.filterIsInstance<TrackEvent>().single().userId)
+        assertTrue(processedEvents.all { it.anonymousId == originalId })
+        assertNull(analytics.userId())
+    }
+
+    @Test
     fun `rapid identify calls preserve each event userId and keep latest userInfo`() = runTest(testDispatcher) {
         val analytics = newAnalytics()
         analytics.pauseEventProcessing()

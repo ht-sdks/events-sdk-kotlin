@@ -13,7 +13,7 @@ class UserInfoPlugin : Plugin {
     override lateinit var analytics: Analytics
 
     override fun execute(event: BaseEvent): BaseEvent {
-        if (event.startupIdentityCaptured) return event
+        if (event.identityCaptured) return event
         if (event.type == EventType.Identify || event.type == EventType.Alias) return event
 
         val current = analytics.userInfo
