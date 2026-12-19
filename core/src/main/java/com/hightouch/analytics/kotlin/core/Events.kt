@@ -5,7 +5,6 @@ import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
-import sovran.kotlin.Store
 import java.util.*
 
 typealias AnalyticsContext = JsonObject
@@ -77,7 +76,7 @@ sealed class BaseEvent {
     abstract var _metadata: DestinationMetadata
 
     @kotlinx.serialization.Transient
-    internal var startupIdentityCaptured = false
+    internal var identityCaptured = false
 
     @kotlinx.serialization.Transient
     internal var bypassDataCollection = false
@@ -88,17 +87,14 @@ sealed class BaseEvent {
         internal const val ALL_INTEGRATIONS_KEY = "All"
     }
 
-    internal fun applyBaseData(enrichment: EnrichmentClosure?) {
+    internal fun applyBaseData(enrichment: EnrichmentClosure?, identity: UserInfo) {
         this.enrichment = enrichment
         this.timestamp = SegmentInstant.now()
         this.context = emptyJsonObject
         this.messageId = UUID.randomUUID().toString()
-    }
-
-    internal suspend fun applyBaseEventData(store: Store) {
-        val userInfo = store.currentState(UserInfo::class) ?: return
-
-        this.anonymousId = userInfo.anonymousId
+        this.anonymousId = identity.anonymousId
+        if (userId.isBlank()) userId = identity.userId.orEmpty()
+        identityCaptured = true
         this.integrations = if (bypassDataCollection) {
             buildJsonObject {
                 put(ALL_INTEGRATIONS_KEY, false)
@@ -106,11 +102,6 @@ sealed class BaseEvent {
             }
         } else {
             emptyJsonObject
-        }
-
-        if (this.userId.isBlank()) {
-            // attach system userId if present
-            this.userId = userInfo.userId ?: ""
         }
     }
 
@@ -136,7 +127,7 @@ sealed class BaseEvent {
             integrations = original.integrations
             userId = original.userId
             _metadata = original._metadata
-            startupIdentityCaptured = original.startupIdentityCaptured
+            identityCaptured = original.identityCaptured
             bypassDataCollection = original.bypassDataCollection
             enrichment = original.enrichment
         }
