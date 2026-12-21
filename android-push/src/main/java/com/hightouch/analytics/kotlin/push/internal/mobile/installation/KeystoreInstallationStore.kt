@@ -26,24 +26,24 @@ internal class KeystoreInstallationStore(
 
     private fun keyStore() = KeyStore.getInstance(PROVIDER).apply { load(null) }
 
+    // Only called without a blob. A crash after deleting it may have left an orphan key.
+    private fun deleteAlias(): CredentialResult = try {
+        keyStore().deleteEntry(alias)
+        CredentialResult.NotFound
+    } catch (e: Exception) {
+        aliasDeletionFailure(failure(e))
+    }
+
     override fun read(): CredentialResult {
         if (!unlocked()) return CredentialResult.Inaccessible(InaccessibleReason.USER_LOCKED)
         val blob = when (val result = files.read(path)) {
-            ReadResult.Missing -> {
-                // A crash after deleting the blob, or a data clear, may have left an orphan.
-                return try {
-                    keyStore().deleteEntry(alias)
-                    CredentialResult.NotFound
-                } catch (e: Exception) {
-                    failure(e)
-                }
-            }
+            ReadResult.Missing -> return deleteAlias()
             ReadResult.Inaccessible -> return CredentialResult.Inaccessible(InaccessibleReason.BLOB_IO)
             ReadResult.FutureVersion -> return CredentialResult.Inaccessible(InaccessibleReason.FUTURE_VERSION)
             ReadResult.Corrupt -> return CredentialResult.Lost(LostReason.BLOB_CORRUPT)
             is ReadResult.Ok -> result.value
         }
-        if (blob.isNotEmpty() && blob[0] > VERSION) {
+        if (blob.isNotEmpty() && blob[0].toUByte() > VERSION.toUByte()) {
             return CredentialResult.Inaccessible(InaccessibleReason.FUTURE_VERSION)
         }
         if (blob.size <= HEADER_SIZE + TAG_BITS / 8 || blob[0] != VERSION || blob[1].toInt() != IV_SIZE) {
@@ -98,9 +98,9 @@ internal class KeystoreInstallationStore(
     override fun write(credential: InstallationCredential): Boolean {
         // Creation only: collision re-mints must remove the previous blob before rotating the key.
         if (!unlocked() || files.read(path) != ReadResult.Missing) return false
+        if (deleteAlias() != CredentialResult.NotFound) return false
         var verified = false
         try {
-            keyStore().deleteEntry(alias)
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
             val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             generator.init(
@@ -136,12 +136,7 @@ internal class KeystoreInstallationStore(
 
     override fun delete(): Boolean {
         if (!unlocked() || !files.delete(path)) return false
-        return try {
-            keyStore().deleteEntry(alias)
-            true
-        } catch (_: Exception) {
-            false
-        }
+        return deleteAlias() == CredentialResult.NotFound
     }
 
     private companion object {
@@ -152,4 +147,11 @@ internal class KeystoreInstallationStore(
         const val HEADER_SIZE = 2 + IV_SIZE
         const val TAG_BITS = 128
     }
+}
+
+/** An absent alias is already deleted. Other cleanup failures aren't evidence of credential loss. */
+internal fun aliasDeletionFailure(failure: CredentialResult): CredentialResult = when (failure) {
+    CredentialResult.Lost(LostReason.KEY_ABSENT) -> CredentialResult.NotFound
+    is CredentialResult.Inaccessible -> failure
+    else -> CredentialResult.Inaccessible(InaccessibleReason.KEYSTORE_ERROR)
 }

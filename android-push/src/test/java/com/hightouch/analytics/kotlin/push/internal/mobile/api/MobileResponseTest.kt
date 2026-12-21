@@ -54,6 +54,22 @@ internal class MobileResponseTest {
     }
 
     @Test
+    fun `explicit nulls are absent only for optional warning and snapshot IDs`() {
+        val fields = """$snapshot,$receipt,"intentRequestId":null,"linkRequestId":null"""
+        fun response(outcome: String, warning: String) = MobileResponse.decode(
+            write, 200, """{"requestId":"$key","outcome":"$outcome","warning":$warning,"data":{$fields}}""",
+        )
+        val applied = response("applied", "null")
+        assertTrue(applied.success)
+        assertNull(applied.warning)
+        assertNull(applied.data?.text("intentRequestId"))
+        assertNull(applied.data?.text("linkRequestId"))
+        assertTrue(response("warning", "null").ambiguous)
+        assertTrue(response("applied", "false").ambiguous)
+        assertTrue(decode(write, """$snapshot,"requestId":null,"outcome":"applied"""").ambiguous)
+    }
+
+    @Test
     fun `invalid 200 never exposes data or a code`() {
         for (body in listOf(
             "", "<html>", "[]", "{}", """{"code":"installation_invalid"}""",

@@ -2,11 +2,13 @@ package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
+import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Call
@@ -229,24 +231,39 @@ internal class MobileApiClientTest {
     }
 
     @ParameterizedTest
-    @EnumSource(Operation::class, names = ["TOKEN", "UNLINK"])
+    @EnumSource(Operation::class, names = ["TOKEN", "UNLINK", "WIPE"])
     fun `503 with immediate retry never sends twice`(operation: Operation) = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After: 0").setBody("""{"code":"operation_paused"}"""))
         server.enqueue(MockResponse().setResponseCode(409))
         val result = api.send(request(operation))
-        if (operation == Operation.TOKEN) {
-            assertEquals(503, result.status)
-            assertEquals(0L, result.retryAfterSeconds)
-            assertEquals("operation_paused", result.code)
-        } else {
-            assertEquals(0, result.status)
-            assertTrue(result.ambiguous)
-        }
+        assertEquals(503, result.status)
+        assertEquals(0L, result.retryAfterSeconds)
+        assertEquals("operation_paused", result.code)
         assertEquals(1, server.requestCount)
     }
 
     @Test
-    fun `503 delay beyond integer range is capped before OkHttp parses it`() = runBlocking {
+    fun `HTTP-date retry after uses the injected wall clock`() = runBlocking {
+        val timed = MobileApiClient(client, clock = { Stamp(58_500L, 0L, null) })
+        for (status in listOf(429, 503)) {
+            server.enqueue(MockResponse().setResponseCode(status).addHeader("Retry-After: Thu, 01 Jan 1970 00:01:00 GMT"))
+            assertEquals(2L, timed.send(request(Operation.WIPE)).retryAfterSeconds)
+        }
+    }
+
+    @Test
+    fun `runtime failure reading a response resumes the caller and releases the connection`() {
+        val broken = MobileApiClient(client, clock = { error("clock failed") })
+        server.enqueue(MockResponse().setResponseCode(429).addHeader("Retry-After: Thu, 01 Jan 1970 00:01:00 GMT"))
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { withTimeout(5_000) { broken.send(request(Operation.TOKEN)) } }
+        }
+        assertEquals("clock failed", failure.message)
+        assertEquals(1, released.get())
+    }
+
+    @Test
+    fun `503 delay beyond integer range is capped without overflowing OkHttp`() = runBlocking {
         server.enqueue(
             MockResponse().setResponseCode(503).addHeader("Retry-After: 999999999999999999999")
                 .setBody("""{"code":"policy_unavailable"}"""),

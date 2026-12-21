@@ -1,6 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import java.text.ParsePosition
 import java.text.SimpleDateFormat
@@ -47,13 +48,19 @@ internal class MobileResponse(
         private val definitive503 = setOf("operation_paused", "policy_unavailable", "verification_unavailable")
         private val warnings = setOf("jwt_missing", "jwt_invalid", "jwt_expired", "jwt_subject_mismatch")
 
-        fun decode(request: MobileRequest, status: Int, body: String, retryAfter: String? = null): MobileResponse {
+        fun decode(
+            request: MobileRequest,
+            status: Int,
+            body: String,
+            retryAfter: String? = null,
+            nowMillis: Long = System.currentTimeMillis(),
+        ): MobileResponse {
             if (status != 200) {
                 val code = when (status) {
                     in definitive4xx, 503 -> body.jsonObjectOrNull()?.text("code")
                     else -> null
                 }
-                return MobileResponse(status, code, retryAfterSeconds = parseRetryAfter(retryAfter))
+                return MobileResponse(status, code, retryAfterSeconds = parseRetryAfter(retryAfter, nowMillis))
             }
 
             val invalid = MobileResponse(200)
@@ -62,7 +69,7 @@ internal class MobileResponse(
             val outcome = envelope.text("outcome") ?: return invalid
             val data = envelope["data"] as? JsonObject ?: return invalid
             val warning = envelope.text("warning")
-            if ("warning" in envelope && warning !in warnings) return invalid
+            if (envelope.hasValue("warning") && warning !in warnings) return invalid
             if (outcome == "warning" && warning == null) return invalid
 
             val valid = when (request.operation) {
@@ -75,6 +82,8 @@ internal class MobileResponse(
             return MobileResponse(200, data = data, outcome = outcome, warning = warning)
         }
 
+        private fun JsonObject.hasValue(key: String) = key in this && this[key] !is JsonNull
+
         private fun validSnapshot(request: MobileRequest, outcome: String, data: JsonObject): Boolean {
             if (outcome !in setOf("applied", "duplicate", "unchanged", "warning")) return false
             val credential = request.credential ?: return false
@@ -86,7 +95,7 @@ internal class MobileResponse(
                 data.flag("linkVerified") == null
             ) return false
             for (id in listOf("intentRequestId", "linkRequestId")) {
-                if (id in data && !MobileValidation.lowercaseUuid(data.text(id) ?: return false)) return false
+                if (data.hasValue(id) && !MobileValidation.lowercaseUuid(data.text(id) ?: return false)) return false
             }
 
             // Receipts are paired with the *current* snapshot, which can already reflect later writes.

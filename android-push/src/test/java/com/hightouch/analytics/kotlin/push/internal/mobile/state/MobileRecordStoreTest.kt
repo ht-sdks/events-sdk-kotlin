@@ -59,14 +59,32 @@ class MobileRecordStoreTest {
     }
 
     @Test fun journalReadClassifiesBeforeDecoding() {
-        files.replace(path, """{"v":2}""".toByteArray())
+        files.put(path, """{"v":2}""")
         assertSame(ReadResult.FutureVersion, store.read())
-        files.replace(path, """{"v":1}""".toByteArray())
+        files.put(path, """{"v":3000000000}""")
+        assertSame(ReadResult.FutureVersion, store.read())
+        files.put(path, """{"v":"2"}""")
         assertSame(ReadResult.Corrupt, store.read())
-        store.preserveCorrupt()
-        assertTrue(files.read("${environment.key}/record.corrupt") is ReadResult.Ok)
+        files.put(path, """{"v":1}""")
+        assertSame(ReadResult.Corrupt, store.read())
         files.inaccessible += path
         assertSame(ReadResult.Inaccessible, store.read())
+    }
+
+    @Test fun preservingCorruptionLeavesLiveEvidenceUntilReplacementCommits() {
+        val backup = "${environment.key}/record.corrupt"
+        files.put(path, "broken")
+        files.mutations.clear()
+        store.preserveCorrupt()
+        assertEquals(listOf("replace $backup"), files.mutations)
+        assertEquals("broken", (files.read(backup) as ReadResult.Ok).value.decodeToString())
+        assertSame(ReadResult.Corrupt, MobileRecordStore(files, environment.key).read())
+        files.failWrite = path
+        assertFalse(store.write(record))
+        assertSame(ReadResult.Corrupt, store.read())
+        files.failWrite = null
+        assertTrue(store.write(record))
+        assertEquals(record, (store.read() as ReadResult.Ok).value)
     }
 
     @Test fun intentIsVisibleBeforeMergeAndReplacementsKeepObligations() {

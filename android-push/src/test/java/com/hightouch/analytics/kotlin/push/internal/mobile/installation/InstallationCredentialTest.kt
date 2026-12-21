@@ -47,6 +47,19 @@ class InstallationCredentialTest {
     }
 
     @Test
+    fun orphanCleanupCannotInvalidateAFreshInstallation() {
+        val absent = aliasDeletionFailure(CredentialResult.Lost(LostReason.KEY_ABSENT))
+        assertEquals(CredentialResult.NotFound, absent)
+        assertEquals(InstallationResolver.Action.MINT, InstallationResolver.resolve(ReadResult.Missing, absent))
+
+        val invalidated = aliasDeletionFailure(CredentialResult.Lost(LostReason.KEY_INVALIDATED))
+        assertEquals(CredentialResult.Inaccessible(InaccessibleReason.KEYSTORE_ERROR), invalidated)
+        assertEquals(InstallationResolver.Action.UNAVAILABLE, InstallationResolver.resolve(ReadResult.Missing, invalidated))
+        val transient = CredentialResult.Inaccessible(InaccessibleReason.TRANSIENT)
+        assertEquals(transient, aliasDeletionFailure(transient))
+    }
+
+    @Test
     fun lockedStorageIsNeverTouchedAndFailedReadsDoNotDeleteBlobs(@TempDir root: File) {
         var unlocked = false
         var calls = 0
@@ -65,8 +78,10 @@ class InstallationCredentialTest {
         assertTrue(files.delete(path))
         files.replace(path, byteArrayOf(1, 11))
         assertEquals(CredentialResult.Lost(LostReason.BLOB_CORRUPT), store.read())
-        files.replace(path, byteArrayOf(2, 12))
-        assertEquals(CredentialResult.Inaccessible(InaccessibleReason.FUTURE_VERSION), store.read())
-        assertFalse(store.write(original))
+        for (version in listOf(2, 0x80, 0xff)) {
+            files.replace(path, byteArrayOf(version.toByte(), 12))
+            assertEquals(CredentialResult.Inaccessible(InaccessibleReason.FUTURE_VERSION), store.read())
+            assertFalse(store.write(original))
+        }
     }
 }

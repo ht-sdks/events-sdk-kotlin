@@ -2,8 +2,10 @@ package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobileClock
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
+import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -19,10 +21,15 @@ import okio.BufferedSink
 import java.io.IOException
 import java.nio.charset.CharacterCodingException
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Separate from both analytics and inbox: no host request factory, cookies, cache or logging. */
-internal class MobileApiClient(private val testClient: OkHttpClient? = null) : MobileTransport {
+internal class MobileApiClient(
+    private val testClient: OkHttpClient? = null,
+    private val clock: MobileClock = MobileClock { Stamp(System.currentTimeMillis(), 0L, null) },
+) : MobileTransport {
     private val client: OkHttpClient get() = testClient ?: sharedClient()
 
     override suspend fun send(request: MobileRequest): MobileResponse {
@@ -34,7 +41,8 @@ internal class MobileApiClient(private val testClient: OkHttpClient? = null) : M
         }
         return execute(wire, { MobileResponse(0) }) { response ->
             val body = response.readLimited()
-            MobileResponse.decode(request, response.code, body, response.header("Retry-After"))
+            val retryAfter = wire.tag(Exchange::class.java)?.retryAfter ?: response.header("Retry-After")
+            MobileResponse.decode(request, response.code, body, retryAfter, clock.now().wall)
         }
     }
 
@@ -60,6 +68,10 @@ internal class MobileApiClient(private val testClient: OkHttpClient? = null) : M
                     response.use(read)
                 } catch (e: IOException) {
                     failure(e)
+                } catch (e: Throwable) {
+                    continuation.resumeWithException(e)
+                    if (e is Error) throw e
+                    return
                 }
                 continuation.resume(result)
             }
@@ -148,24 +160,23 @@ private class FrozenJson(private val bytes: ByteArray) : RequestBody() {
     }
 }
 
-// OkHttp can follow 503 Retry-After: 0 even with retries off. Bodyless DELETE cannot be
-// marked one-shot. Follow-ups copy the request tag, so guard every exchange for this call.
-private class Exchange(var started: Boolean = false)
+// Follow-ups copy the request tag, so guard every exchange for this call.
+private class Exchange {
+    val started = AtomicBoolean()
+    @Volatile var retryAfter: String? = null
+}
 
 private object ExchangeGuard : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val exchange = request.tag(Exchange::class.java) ?: throw IOException("Missing exchange tag")
-        if (exchange.started) throw IOException("Refused repeat Mobile API exchange")
-        exchange.started = true
+        if (exchange.started.getAndSet(true)) throw IOException("Refused repeat Mobile API exchange")
         val response = chain.proceed(request)
-        // For 503, OkHttp 4.12 calls Integer.valueOf on digit-only Retry-After values
-        // before the callback runs. Clamp overflow here so it cannot crash the dispatcher.
+        // Keep 503 Retry-After for our decoder only. OkHttp can replay a bodyless DELETE
+        // on zero even with retries off, or throw on a delay that overflows an Int.
         if (response.code == 503) {
-            val delay = response.header("Retry-After")
-            if (delay != null && delay.length >= 10 && delay.all { it in '0'..'9' }) {
-                return response.newBuilder().header("Retry-After", parseRetryAfter(delay).toString()).build()
-            }
+            exchange.retryAfter = response.header("Retry-After") ?: return response
+            return response.newBuilder().removeHeader("Retry-After").build()
         }
         return response
     }
