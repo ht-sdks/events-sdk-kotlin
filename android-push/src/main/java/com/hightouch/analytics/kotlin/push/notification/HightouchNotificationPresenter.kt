@@ -171,7 +171,6 @@ internal object HightouchNotificationPresenter {
     // POST_NOTIFICATIONS is guarded at runtime via NotificationManagerCompat.areNotificationsEnabled()
     // below. Lint can't see across that check into the nm.notify() call site.
     @SuppressLint("MissingPermission")
-    @VisibleForTesting
     internal fun postNotification(
         context: Context,
         data: Map<String, String>,

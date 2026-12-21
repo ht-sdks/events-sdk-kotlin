@@ -1,5 +1,6 @@
 package com.hightouch.analytics.kotlin.push
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -72,6 +73,8 @@ object HightouchPush {
         override fun toString() = "PushSnapshot"
     }
 
+    // Both initialize overloads reduce the host context to applicationContext before publication.
+    @SuppressLint("StaticFieldLeak")
     @Volatile private var snapshot: Snapshot? = null
     private var preInitToken: String? = null
     private var warnedLegacy = false

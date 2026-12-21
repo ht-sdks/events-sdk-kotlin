@@ -6,8 +6,8 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.StrictMode
 import android.util.Log
-import androidx.annotation.RequiresApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hightouch.analytics.kotlin.android.Analytics
 import com.hightouch.analytics.kotlin.push.HightouchMobileRegion
@@ -141,7 +141,7 @@ class MobileStrictModeTest {
         wipeData()
     }
 
-    @RequiresApi(28)
+    @SdkSuppress(minSdkVersion = 28)
     private object Listener {
         fun install(builder: StrictMode.ThreadPolicy.Builder, violations: ConcurrentLinkedQueue<String>) {
             builder.penaltyListener(Runnable::run) { violations.add(Log.getStackTraceString(it)) }

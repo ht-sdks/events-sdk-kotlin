@@ -1,7 +1,6 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.installation
 
 import android.os.Build
-import androidx.annotation.RequiresApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
@@ -25,7 +24,6 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 @SdkSuppress(minSdkVersion = 23)
-@RequiresApi(23)
 class KeystoreInstallationStoreTest {
     private val key = UUID.randomUUID().toString().replace("-", "")
     private val otherKey = UUID.randomUUID().toString().replace("-", "")
