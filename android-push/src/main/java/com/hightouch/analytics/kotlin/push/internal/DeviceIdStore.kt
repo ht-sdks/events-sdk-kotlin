@@ -2,6 +2,7 @@ package com.hightouch.analytics.kotlin.push.internal
 
 import android.content.Context
 import android.util.Log
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -21,6 +22,20 @@ internal class DeviceIdStore(private val dir: File?) {
 
     private var cached: String? = null
     private var warnedUnreadable = false
+
+    /** Only the actual no-backup file proves an upgrade, not a cached or newly minted ID. */
+    fun readExisting(): String? {
+        val directory = dir ?: return null
+        return try {
+            val file = File(directory, FILE_NAME)
+            if (!file.isFile || file.length() !in 36L..64L) return null
+            file.readText(Charsets.UTF_8).trim().takeIf(MobileValidation::appId)
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
 
     /**
      * Returns the stored ID, minting and storing one if none exists.

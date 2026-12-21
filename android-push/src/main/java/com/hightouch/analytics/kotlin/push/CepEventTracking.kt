@@ -1,10 +1,20 @@
 package com.hightouch.analytics.kotlin.push
 
+import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.core.platform.EnrichmentClosure
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+internal sealed class DeviceIdOverride {
+    object FromBinding : DeviceIdOverride()
+    class Explicit(val id: String) : DeviceIdOverride()
+    object Omit : DeviceIdOverride()
+}
+
+/** Capture the pipeline and both identifiers together, even across a concurrent reinitialization. */
+internal class CepRoute(val analytics: Analytics, val appId: String, val deviceId: () -> String?)
 
 /**
  * Shared CEP event constants and `track` helper.
@@ -44,11 +54,15 @@ internal object CepEventTracking {
     }
 
     /** Properties attached to every CEP event. */
-    fun baseProperties(channel: Channel = Channel.PUSH): JsonObject = buildJsonObject {
+    fun baseProperties(
+        channel: Channel = Channel.PUSH,
+        appId: String = HightouchPush.cepAppId,
+        deviceId: String? = HightouchPush.cepDeviceId,
+    ): JsonObject = buildJsonObject {
         put("channel_type", channel.channelType)
         put("_ht_cep_source", channel.source)
-        put("app_id", HightouchPush.cepAppId)
-        HightouchPush.cepDeviceId?.let { put("device_id", it) }
+        put("app_id", appId)
+        deviceId?.let { put("device_id", it) }
     }
 
     /**
@@ -63,12 +77,15 @@ internal object CepEventTracking {
         properties: JsonObject = EMPTY,
         messageContext: JsonObject? = null,
         channel: Channel = Channel.PUSH,
+        appId: String = HightouchPush.cepAppId,
+        deviceId: String? = HightouchPush.cepDeviceId,
     ): JsonObject = buildJsonObject {
         // for-loop iteration (not Map.forEach) to avoid the API-24 java.util.Map.forEach binding;
         // the minSdk is 21.
-        messageContext?.let { for ((k, v) in it) put(k, v) }
-        for ((k, v) in properties) put(k, v)
-        for ((k, v) in baseProperties(channel)) put(k, v)
+        // A missing ID is authoritative too: Omit must not pick one up from the payload.
+        messageContext?.let { for ((k, v) in it) if (k != "device_id") put(k, v) }
+        for ((k, v) in properties) if (k != "device_id") put(k, v)
+        for ((k, v) in baseProperties(channel, appId, deviceId)) put(k, v)
     }
 
     /**
@@ -83,13 +100,25 @@ internal object CepEventTracking {
         enrichment: EnrichmentClosure? = null,
         channel: Channel = Channel.PUSH,
         bypassDataCollection: Boolean = false,
+        analytics: Analytics? = null,
+        appId: String? = null,
+        deviceId: DeviceIdOverride = DeviceIdOverride.FromBinding,
     ) {
-        val analytics = HightouchPush.cepAnalytics ?: return
-        val merged = mergedProperties(properties, messageContext, channel)
+        // An explicitly routed cleanup must not consult a newer global binding.
+        val route = if (analytics == null || appId == null || deviceId === DeviceIdOverride.FromBinding) {
+            HightouchPush.cepRoute ?: return
+        } else null
+        val target = analytics ?: route!!.analytics
+        val id = when (deviceId) {
+            DeviceIdOverride.FromBinding -> route!!.deviceId()
+            is DeviceIdOverride.Explicit -> deviceId.id
+            DeviceIdOverride.Omit -> null
+        }
+        val merged = mergedProperties(properties, messageContext, channel, appId ?: route!!.appId, id)
         if (bypassDataCollection) {
-            analytics.trackBypassingDataCollection(name, merged, enrichment)
+            target.trackBypassingDataCollection(name, merged, enrichment)
         } else {
-            analytics.track(name, merged, enrichment)
+            target.track(name, merged, enrichment)
         }
     }
 

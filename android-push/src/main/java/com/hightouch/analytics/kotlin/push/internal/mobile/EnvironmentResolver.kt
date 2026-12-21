@@ -2,6 +2,7 @@ package com.hightouch.analytics.kotlin.push.internal.mobile
 
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.DurableFiles
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.IntentStore
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.Kind
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.Migration
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.MigrationSeed
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileIntent
@@ -70,7 +71,8 @@ internal class EnvironmentResolver(private val files: DurableFiles) {
         val stored = index.read()
         if (stored.blocked()) return unavailable(stored)
         val previous = (stored as? ReadResult.Ok)?.value
-        val handoff = previous?.lastDecommission?.takeIf { it.hostWipeRequested }?.outcome
+        val last = previous?.lastDecommission
+        val handoff = last?.takeIf { it.hostWipeRequested }?.outcome
 
         // Inspect *all* directories before any repair, including obsolete stale names. A
         // downgrade must not even clean a shell if a later directory needs a newer SDK.
@@ -110,13 +112,13 @@ internal class EnvironmentResolver(private val files: DurableFiles) {
         val off = existing.any {
             it.snapshot.staleWipe || (it.intent?.collectionOffRevision ?: 0) != 0L
         }
-        return resume(selected, configured, handoff, off)
+        return resume(selected, configured, last, off)
     }
 
     private fun resume(
         directory: Directory,
         configured: MobileEnvironment?,
-        handoff: String?,
+        last: LastDecommission?,
         collectionOff: Boolean
     ): EnvironmentResolution {
         val snapshot = directory.snapshot
@@ -148,10 +150,19 @@ internal class EnvironmentResolver(private val files: DurableFiles) {
                 true
             }
         }
+        // Removal deletes the record after the credential, before the intent. A crash
+        // in that gap must resume local removal with the indexed outcome, not mint or
+        // report a fresh success. Only the *stored* intent can establish that it left.
+        val removing = saved?.decommission == true && directory.record == ReadResult.Missing &&
+            "credential.bin" !in directory.entries && last?.environmentKey == directory.key
+        val recordView = if (removing) {
+            ReadResult.Ok(MobileRecord(intent.environment, removing = true, decommission = true,
+                deletion = last?.outcome))
+        } else directory.record
         return EnvironmentResolution.Ready(
-            intent, directory.record, durable,
+            intent, recordView, durable,
             recovery = saved == null && directory.key == configured?.key,
-            handoff = handoff.takeUnless { leaving },
+            handoff = last?.takeIf { !leaving && it.hostWipeRequested }?.outcome,
             collectionOff = collectionOff || intent.collectionOffRevision != 0L
         )
     }
@@ -205,7 +216,8 @@ internal class EnvironmentResolver(private val files: DurableFiles) {
             "credential.bin" !in entries
 
         fun leaving(configured: MobileEnvironment?) = key != configured?.key || intent == null ||
-            intent.decommission || recordValue?.removing == true || recordValue?.decommission == true
+            intent.decommission || recordValue?.removing == true || recordValue?.decommission == true ||
+            recordValue?.barrier?.kind == Kind.DECOMMISSION
     }
 
     private fun ReadResult<*>.blocked() = this == ReadResult.Inaccessible || this == ReadResult.FutureVersion
