@@ -74,7 +74,7 @@ class EventFragment(val type: EventType, val analytics: Analytics) : Fragment() 
                 }
                 val codeString = colorFormat(eventStr)
                 activity?.runOnUiThread {
-                    codeView.text = Html.fromHtml(codeString)
+                    codeView.text = Html.fromHtml(codeString, Html.FROM_HTML_MODE_LEGACY)
                 }
                 return super.execute(event)
             }
@@ -110,10 +110,12 @@ class EventFragment(val type: EventType, val analytics: Analytics) : Fragment() 
         container.addView(view)
     }
 
-    private inline fun <reified T : BaseEvent> eventStr(event: T) = Json {
+    private val eventJson = Json {
         prettyPrint = true
         encodeDefaults = true
-    }.encodeToString(event)
+    }
+
+    private inline fun <reified T : BaseEvent> eventStr(event: T) = eventJson.encodeToString(event)
 
     private fun colorFormat(text: String): String {
         val spacer = fun(match: MatchResult): CharSequence {
