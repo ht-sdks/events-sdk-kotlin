@@ -150,11 +150,14 @@ internal data class MobileRecord(
     val configurationBlock: Wait? = null,
     val authBlock: String? = null,
     val stateReadOwed: Boolean = false,
+    val unsubscribeProbeOwed: Boolean = false,
     val legacyCleanup: LegacyCleanup = LegacyCleanup(),
 ) {
     val retired get() = phase == Phase.REVOKED || phase == Phase.INVALIDATED
     val wiping get() = barrier != null && barrier.kind != Kind.LOGOUT
     val evidence get() = attempts.values.any { it.uncertain && it.operation != Operation.WIPE }
+    val needsGuestUnsubscribeProbe get() = stateReadOwed && unsubscribeProbeOwed && phase == Phase.CONFIRMED &&
+        session == null && snapshot?.linkState == "guest"
 
     fun valid(key: String): Boolean =
         v == 1 && environment.valid() && environment.key == key &&

@@ -47,6 +47,8 @@ internal class MobileSyncEngine(
         private set
     @Volatile var slowestWrite = 0L
         private set
+    @Volatile var writesOver200Millis = 0L
+        private set
     @Volatile private var credential: InstallationCredential? = null
     @Volatile private var ordinary: Job? = null
     @Volatile private var pendingToken: TokenObservation? = null
@@ -81,7 +83,8 @@ internal class MobileSyncEngine(
     val pending get() = state.let { it.wipe || it.logout || it.leaving || it.record.wiping }
     val waitMillis get() = r.floors[Pool.SAFETY]?.remaining(clock.now()) ?: 0L
 
-    fun start() {
+    fun start(preInitToken: String? = null) {
+        if (preInitToken != null) observe(preInitToken, false, null, initial = true)
         authTrigger = true
         fetchAfterStart = !ready.isCompleted
         unpark = true
@@ -111,7 +114,9 @@ internal class MobileSyncEngine(
             if (next === old.intent && old.durable) return
             val start = System.nanoTime()
             val durable = intents.write(next, stale, wipe)
-            slowestWrite = maxOf(slowestWrite, (System.nanoTime() - start) / 1_000_000)
+            val elapsedNanos = System.nanoTime() - start
+            slowestWrite = maxOf(slowestWrite, elapsedNanos / 1_000_000)
+            if (elapsedNanos > 200_000_000L) writesOver200Millis++
             state = MobileState(next, old.record, durable, pendingToken?.hash)
             old
         }
@@ -194,9 +199,11 @@ internal class MobileSyncEngine(
 
     fun provider(token: String, explicit: Boolean = false) = observe(token, explicit, null)
 
-    private fun observe(token: String, explicit: Boolean, fetch: Pair<Long, Long>?) {
+    private fun observe(token: String, explicit: Boolean, fetch: Pair<Long, Long>?, initial: Boolean = false) {
         if (!MobileValidation.token(token) || !scope.isActive || state.leaving || state.wipe || r.wiping) return
         synchronized(this) {
+            // A refresh may have reached the published binding while initialize was opening messages.
+            if (initial && (pendingToken != null || r.retirementEpoch != launchEpoch)) return
             if (fetch != null && (r.retirementEpoch != fetch.second ||
                     sequence.get() != fetch.first && pendingToken?.token != token)
             ) return
@@ -214,7 +221,7 @@ internal class MobileSyncEngine(
             host.saveToken(token)
         }
         if (explicit) unblock = true
-        trigger(provider = true)
+        if (!initial) trigger(provider = true)
     }
 
     private fun fetch() {
@@ -258,6 +265,12 @@ internal class MobileSyncEngine(
         storageError = false
         val before = synchronized(IntentStore.lock) {
             state.also { state = MobileState(it.intent, next, it.durable, pendingToken?.hash) }
+        }
+        val previous = before.record.barrier
+        val barrier = next.barrier
+        // Replace once per new durable obligation, never for progress on an existing one.
+        if (barrier != null && (previous?.kind != barrier.kind || previous.revision != barrier.revision) && enabled) {
+            host.enqueue(true)
         }
         deletionChanged(before)
         if (state.inboxFence != null && state.inboxFence != before.inboxFence) host.fenceChanged()
@@ -304,7 +317,6 @@ internal class MobileSyncEngine(
             if (launchEpoch == r.retirementEpoch) fetch()
         }
         while (scope.isActive) {
-            val before = r
             val now = clock.now()
             var next = state.merge()
             if (unpark) {
@@ -332,7 +344,6 @@ internal class MobileSyncEngine(
                 configurationBlock = next.configurationBlock?.rebase(now)?.takeIf { it.remaining(now) > 0 },
             )
             if (!commit(next)) return
-            if (before.barrier != next.barrier && next.barrier != null && enabled) host.enqueue(true)
             if (!synchronizedState) return
             if (r.removing) {
                 host.remove(r.deletion ?: "state_unreadable", state.wipe)
@@ -399,8 +410,8 @@ internal class MobileSyncEngine(
         val resolution = InstallationResolver.resolve(source, result, state.wipe || state.leaving,
             Operation.REGISTER in r.attempts)
         if (resolution == Resolution.UNAVAILABLE) {
-            if (pending && enabled) host.enqueue(true)
-            if (!corrupt) commit(state.merge().copy(credentialHealth = assessment.health))
+            val recorded = !corrupt && commit(state.merge().copy(credentialHealth = assessment.health))
+            if (!recorded && pending && enabled) host.enqueue(false)
             return false
         }
         if (corrupt) records.preserveCorrupt()
@@ -432,7 +443,6 @@ internal class MobileSyncEngine(
         if (ok) {
             corrupt = false
             needsResolution = false
-            if (r.barrier != null && enabled) host.enqueue(true)
         }
         return ok
     }
@@ -662,7 +672,7 @@ internal class MobileSyncEngine(
 
     private fun complete(response: MobileResponse, attempt: Attempt?): Boolean {
         val data = requireNotNull(response.data)
-        var updated = AttemptResolver.applySnapshot(r, data).copy(stateReadOwed = false)
+        var updated = AttemptResolver.applySnapshot(r, data).copy(stateReadOwed = false, unsubscribeProbeOwed = false)
         if (attempt != null) {
             updated = AttemptResolver.completeAttempt(updated, attempt, data, clock.now())
             if (attempt.conflict != null) updated = updated.copy(attempts = updated.attempts - attempt.operation)
@@ -679,7 +689,7 @@ internal class MobileSyncEngine(
         val before = r
         val safety = before.barrier != null && before.barrier.parked.not()
         val request = AttemptResolver.probe(before, credential ?: return false, attempt?.key)
-        val response = exchange(request, safety || before.stateReadOwed) ?: return false
+        val response = exchange(request, safety || before.needsGuestUnsubscribeProbe) ?: return false
         if (!synchronizedState || !enabled) return false
         if (response.success) {
             failures.remove(Pool.STANDARD)
@@ -827,7 +837,11 @@ internal class MobileSyncEngine(
             MobileResponse(0)
         }
         if (response.code == "installation_invalid" && request.credential != null) invalidate()
-        if (response.code == "stale_link" && request.credential != null && commit(r.copy(stateReadOwed = true))) wake()
+        if (response.code == "stale_link" && request.credential != null) {
+            // The guest read also supplies the version needed to unsubscribe with collection off.
+            val unsubscribe = safety || request.operation == Operation.GUEST_READ || r.unsubscribeProbeOwed
+            if (commit(r.copy(stateReadOwed = true, unsubscribeProbeOwed = unsubscribe))) wake()
+        }
         if (response.status == 429 || response.status == 503) {
             backoff(r, if (safety) Pool.SAFETY else Pool.STANDARD, response)
         }

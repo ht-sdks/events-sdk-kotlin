@@ -332,6 +332,18 @@ class MobileAcceptanceTest {
         assertEquals("unsubscribed", server.profile("P", TOPIC).status)
     }
 
+    @Test fun `stale guest unsubscribe probes state with collection off without replaying the choice`() = handset {
+        start()
+        turn { collection(false) }
+        val version = (result(consent()) as Subscription.Loaded).subscription.version
+        server.reject(GUEST_UPDATE, 409, "stale_link")
+        assertEquals(Subscription.NotGuest, result(consent(status = UNSUBSCRIBED, version = version)))
+        assertEquals(listOf(GUEST_UPDATE, STATE), calls.takeLast(2).map { it.op })
+        assertFalse(record.stateReadOwed)
+        assertFalse(record.unsubscribeProbeOwed)
+        assertEquals(1, server.calls(GUEST_UPDATE).size)
+    }
+
     @Test fun `ambiguous guest choice gets one display read and no replay on restart`() = handset {
         start()
         val version = (result(consent()) as Subscription.Loaded).subscription.version
@@ -603,6 +615,16 @@ class MobileAcceptanceTest {
         assertEquals(Phase.CONFIRMED, record.phase)
     }
 
+    @Test fun `refresh arriving before startup finishes supersedes buffered provider token`() = handset {
+        providerToken = null
+        start(drain = false)
+        engine.provider(ROTATED)
+        engine.start(preInitToken = ORIGINAL)
+        drain()
+        assertEquals(ROTATED, device.token)
+        assertEquals(listOf(REGISTER), calls.map { it.op })
+    }
+
     @Test fun `fetch overtaken by onNewToken cannot undo rotation`() = handset {
         providerToken = null
         start()
@@ -777,6 +799,23 @@ class MobileAcceptanceTest {
         start()
         assertEquals(listOf(LINK_INTENT, TOKEN, LINK), calls.drop(before).map { it.op })
         assertEquals("B", device.user)
+    }
+
+    @Test fun `credential reconciliation preserves safety work backoff after the initial replacement`() = handset {
+        start()
+        result(identify("A"))
+        installations.unavailable = CredentialResult.Inaccessible(InaccessibleReason.TRANSIENT)
+        start()
+        turn { logout() }
+        assertEquals(listOf(true), enqueues)
+        enqueues.clear()
+        start()
+        turn { engine.foreground() }
+        assertEquals(listOf(false, false), enqueues)
+        installations.unavailable = null
+        turn { engine.foreground() }
+        assertEquals(listOf(false, false, false), enqueues)
+        assertEquals("guest", device.state)
     }
 
     @Test fun `safety-only wake after logout death obeys kill switch and never fetches a token`() = handset {

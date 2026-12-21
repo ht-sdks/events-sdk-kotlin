@@ -96,22 +96,28 @@ class MobilePushFacadeTest {
         val prefs = PushPreferences(context)
         prefs.token = "legacy-token"
         val id = DeviceIdStore(context).getOrCreate()
-        val events = mutableListOf<JsonObject>()
-        every { analytics.trackBypassingDataCollection(allAny()) } answers { events.add(secondArg()) }
+        val events = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val caller = Thread.currentThread()
+        every { analytics.trackBypassingDataCollection(allAny()) } answers {
+            assertFalse(Thread.currentThread() === caller)
+            events.add(secondArg())
+        }
         HightouchPush.initialize(analytics, config)
         assertNull(HightouchPush.cepDeviceId)
         HightouchPush.identify("old")
         HightouchPush.register("ignored")
         HightouchPush.wipeData()
+        verify(timeout = 5000) { analytics.flush() }
         val deleted = events.single()
         assertEquals("deleted", deleted["provider_event_type"]?.jsonPrimitive?.content)
         assertEquals(APP_ID, deleted["app_id"]?.jsonPrimitive?.content)
         assertEquals(id, deleted["device_id"]?.jsonPrimitive?.content)
         assertEquals("legacy-token", deleted["token"]?.jsonPrimitive?.content)
         assertEquals("old", deleted["userId"]?.jsonPrimitive?.content)
-        verify { analytics.flush() }
         legacyFile.delete()
         HightouchPush.wipeData()
+        // Wait for the serial engine dispatcher to finish checking the missing file.
+        runBlocking { HightouchPush.mobileBinding!!.withLegacyWipeEvidence { error("Unexpected ID") }!!.join() }
         assertEquals(1, events.size)
         assertFalse(legacyFile.exists())
         assertFalse(root.exists())

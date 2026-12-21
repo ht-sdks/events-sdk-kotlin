@@ -51,10 +51,9 @@ internal object MobileScheduler {
             return if (allowed != null) Action.Reenroll else Action.Idle
         }
 
-        // Guest consent can owe a stale_link read even with collection off. Launch recovery
-        // for a pending link must not use this exception to the ordinary gate.
+        // Only an unsubscribe may bypass the ordinary gate for a guest stale_link read.
         val standard = r.waitFor(Pool.STANDARD, now)
-        if (r.stateReadOwed && r.phase == Phase.CONFIRMED && r.session == null && r.snapshot?.linkState == "guest") {
+        if (r.needsGuestUnsubscribeProbe) {
             return if (standard > 0L) Action.Sleep(standard) else Action.Probe(null)
         }
         if (!collection || ordinaryParked) return Action.Idle

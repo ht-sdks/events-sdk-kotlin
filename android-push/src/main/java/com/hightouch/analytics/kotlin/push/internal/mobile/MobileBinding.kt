@@ -266,8 +266,7 @@ internal class MobileBinding private constructor(
                 handoff = null
                 current.start()
             }
-        } else current.start()
-        if (preInitToken != null && mobile && !holdLegacy) current.provider(preInitToken)
+        } else current.start(preInitToken?.takeIf { mobile && !holdLegacy })
     }
 
     private fun inboxScope(): MobileInboxScope {
@@ -297,6 +296,19 @@ internal class MobileBinding private constructor(
     }
     fun logout() = disk { recover(false); engine?.logout() }
     fun wipe() = disk { recover(true); engine?.wipe() }
+    fun withLegacyWipeEvidence(emit: (String) -> Unit): Job? {
+        if (Build.VERSION.SDK_INT >= 23 || environment == null) return null
+        return CoroutineScope(dispatcher).launch {
+            if (!active || !analytics.enabled || !platform.isMainProcess()) return@launch
+            try {
+                // Restored preferences alone cannot prove that this device owns a legacy row.
+                val id = legacyId() ?: return@launch
+                if (active && analytics.enabled) emit(id)
+            } catch (_: Exception) {
+                report("Push legacy deletion unavailable")
+            }
+        }
+    }
     fun collection(enabled: Boolean) = disk { recover(); engine?.collection(enabled) }
     fun setJwt(userId: String, jwt: String) { recover(); engine?.setJwt(userId, jwt) }
     fun identify(userId: String, jwt: String?): Deferred<HightouchPushIdentifyResult> = disk {
@@ -327,6 +339,7 @@ internal class MobileBinding private constructor(
         put("safetyWorkAccepted", accepted.toString())
         val current = engine ?: return@buildMap
         put("slowestIntentWriteMillis", current.slowestWrite.toString())
+        put("intentWritesOver200Millis", current.writesOver200Millis.toString())
         put("credential", current.credentialStatus)
         val view = current.state
         put("intentRevision", view.intent.revision.toString())

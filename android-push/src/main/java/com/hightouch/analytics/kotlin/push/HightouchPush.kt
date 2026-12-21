@@ -21,8 +21,6 @@ import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.OsNotificationPermission
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileBinding
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.android.Analytics as AndroidAnalytics
@@ -583,21 +581,17 @@ object HightouchPush {
             current.deleteLegacy(current.route.deviceId())
             current.prefs.lastUploadedAtMillis = 0L
             current.prefs.lastReportedNotificationPermission = null
-        } else if (Build.VERSION.SDK_INT < 23 && current.analytics.enabled &&
-            MobileEnvironment.from(current.config) != null && MobilePlatform(current.context).isMainProcess()
-        ) {
-            // A backed-up token by itself is not evidence that this device owns a legacy row.
-            DeviceIdStore(current.context).readExisting()?.let { current.deleteLegacy(it) }
+        } else if (Build.VERSION.SDK_INT < 23 && current.analytics.enabled) {
+            // Capture identity before the reset; the legacy proof and cached token are read off-thread.
+            val outgoingAnonymousId = current.analytics.anonymousId()
+            binding.withLegacyWipeEvidence { id -> current.deleteLegacy(id, outgoingAnonymousId) }
         }
         current.clearLocalUser()
         if (binding.mobile || binding.holdLegacy) binding.wake()
     }
 
-    private fun Snapshot.deleteLegacy(deviceId: String?) {
-        // Capture identity before the reset below: it swaps in a new anonymousId immediately,
-        // while the event is attributed asynchronously.
+    private fun Snapshot.deleteLegacy(deviceId: String?, outgoingAnonymousId: String = analytics.anonymousId()) {
         val outgoingUserId = localUserId
-        val outgoingAnonymousId = analytics.anonymousId()
         val token = prefs.token
         if (analytics.enabled && (deviceId != null || token != null)) {
             CepEventTracking.track(
