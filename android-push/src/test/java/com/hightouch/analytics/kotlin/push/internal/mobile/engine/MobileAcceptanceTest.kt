@@ -37,14 +37,29 @@ class MobileAcceptanceTest {
         MobileAcceptanceHarness().apply { script(); finish() }
     }
 
+    private fun MobileAcceptanceHarness.assertCredentialLostReset() {
+        // Death may discard a posted notification, but must not deliver it twice.
+        if (!cuts.crashed || resets.isNotEmpty()) assertEquals(listOf(Reset.CREDENTIAL_LOST), resets)
+    }
+
     /** Discover actual effects, then cut both sides of each. Each run has a fresh server and
      * disk; within that run they survive death. No assertion on the terminal state is skipped. */
-    private fun sweep(script: MobileAcceptanceHarness.() -> Unit) {
-        val baseline = MobileAcceptanceHarness().apply { script(); finish() }.cuts.trace
-        check(baseline.isNotEmpty() && baseline.size % 2 == 0)
-        for ((target, effect) in baseline.withIndex()) {
+    private fun sweep(
+        prepare: MobileAcceptanceHarness.() -> Unit = {},
+        script: MobileAcceptanceHarness.() -> Unit,
+    ) {
+        // Some starting conditions (external corruption, an already dispatched request)
+        // must exist before the first cut. Recreate those fixtures for every run.
+        val reference = MobileAcceptanceHarness().apply(prepare)
+        val first = reference.cuts.trace.size
+        val baseline = reference.apply { script(); finish() }.cuts.trace
+        check(baseline.size > first && baseline.size % 2 == 0)
+        for (target in first until baseline.size) {
+            val effect = baseline[target]
             val phone = MobileAcceptanceHarness(target)
             try {
+                phone.prepare()
+                check(phone.cuts.trace.size == first)
                 phone.script()
                 phone.finish()
                 check(phone.cuts.crashed && phone.cuts.trace.take(target + 1) == baseline.take(target + 1))
@@ -101,10 +116,11 @@ class MobileAcceptanceTest {
         assertFalse(collecting)
     }
 
-    @Test fun `timeout followed by logout never replays the old link`() = handset {
+    @Test fun `timeout followed by logout never replays the old link`() = sweep(prepare = {
         start()
         server.reject(LINK, 408, "timeout")
         assertEquals(Identify.Deferred("retry"), result(identify("A")))
+    }) {
         turn { logout() }
         advance(120_000)
         assertEquals(1, server.calls(LINK).size)
@@ -124,17 +140,19 @@ class MobileAcceptanceTest {
         assertNull(state.session)
     }
 
-    @Test fun `guest cancel suppresses even an intent that commits after process replacement`() = handset {
+    @Test fun `guest cancel suppresses even an intent that commits after process replacement`() = sweep(prepare = {
         start()
         server.hold(LINK_INTENT)
         turn { identify("A") }
-        val late = server.calls(LINK_INTENT).single()
         logout()
+    }) {
+        val late = server.calls(LINK_INTENT).single()
         start()
-        val cancel = server.calls(UNLINK).single()
-        assertEquals(late.key, cancel.request.cancelIntent)
-        assertEquals("noop", cancel.answer?.data?.text("outcome"))
-        assertEquals("stale_link", server.complete(late).code)
+        val cancels = server.calls(UNLINK)
+        assertEquals(listOf(late.key), cancels.map { it.request.cancelIntent }.distinct())
+        assertEquals(1, cancels.count { it.answer?.outcome == "unchanged" })
+        assertTrue(cancels.all { it.answer?.data?.text("outcome") == "noop" })
+        turn { assertEquals("stale_link", server.complete(late).code) }
         assertEquals("guest", device.state)
         assertEquals(Link.Guest, state.linkState)
     }
@@ -159,12 +177,13 @@ class MobileAcceptanceTest {
         assertEquals("guest", device.state)
     }
 
-    @Test fun `link receipt beats expiry after a lost response`() = handset {
+    @Test fun `link receipt beats expiry after a lost response`() = sweep(prepare = {
         start()
         server.drop(LINK)
         turn { identify("A") }
         assertEquals("A", device.user)
         server.expired += jwt("A")
+    }) {
         advance(1_000)
         assertEquals(server.calls(LINK).single().key, calls.last().fields.text("requestId"))
         assertEquals(STATE, calls.last().op)
@@ -172,36 +191,41 @@ class MobileAcceptanceTest {
         assertTrue(failures.isEmpty())
     }
 
-    @Test fun `first POST may commit after the restarted client probed a missing installation`() = handset {
+    @Test fun `first POST may commit after the restarted client probed a missing installation`() = sweep(prepare = {
         server.hold(REGISTER)
         start()
-        val original = calls.single()
         providerToken = null
+    }) {
+        val original = calls.single()
         start()
         assertEquals(STATE, calls.last().op)
         assertEquals("installation_invalid", calls.last().answer?.code)
         assertEquals(1, server.calls(REGISTER).size)
-        assertTrue(server.complete(original).success)
-        turn { engine.provider(ORIGINAL) }
+        turn { assertTrue(server.complete(original).success) }
+        turn { rotate(ORIGINAL) }
         val replay = server.calls(REGISTER).last()
-        assertEquals("duplicate", replay.answer?.outcome)
+        if (!cuts.crashed || replay !== original) assertEquals("duplicate", replay.answer?.outcome)
         assertEquals(original.key, replay.key)
         assertEquals(original.request.body, replay.request.body)
         assertEquals(1, installations.mints.size)
         assertEquals(Phase.CONFIRMED, record.phase)
     }
 
-    @Test fun `unconfirmed wipe rechecks once without registering even if first POST arrives late`() = handset {
+    @Test fun `unconfirmed wipe rechecks once without registering even if first POST arrives late`() = sweep(prepare = {
         server.hold(REGISTER)
         start()
+        providerToken = null
+    }) {
         val original = calls.single()
         turn { wipe() }
         advance(599_999)
         assertEquals(Deletion.Pending, state.deletion)
-        assertEquals(1, server.calls(WIPE).size)
-        assertTrue(server.complete(original).success)
+        assertEquals(listOf(0L), server.calls(WIPE).map { it.at }.distinct())
+        turn { assertTrue(server.complete(original).success) }
         advance(1)
-        assertEquals(listOf(REGISTER, WIPE, WIPE), calls.map { it.op })
+        assertEquals(1, server.calls(REGISTER).size)
+        assertEquals(listOf(0L, 600_000L), server.calls(WIPE).map { it.at }.distinct())
+        if (!cuts.crashed) assertEquals(listOf(REGISTER, WIPE, WIPE), calls.map { it.op })
         assertEquals(Deletion.Confirmed, state.deletion)
         assertTrue(device.revoked)
     }
@@ -228,14 +252,14 @@ class MobileAcceptanceTest {
 
     @Test fun `unchanged conflicts exhaust a bounded budget without reminting`() {
         for ((op, code) in listOf(TOKEN to "stale_token", TOKEN to "token_occupied", LINK_INTENT to "stale_link")) {
-            handset {
-                start()
+            sweep(prepare = { start() }) {
                 val original = record.deviceId
                 server.reject(op, 409, code, count = 10)
                 turn { if (op == LINK_INTENT) identify("A") else rotate() }
                 advance(600_000)
                 repeat(3) { turn { engine.wake() } }
-                assertEquals(3, server.calls(op).size)
+                // One refusal may be lost before the budget is persisted.
+                assertTrue(server.calls(op).size in 3..(if (cuts.crashed) 4 else 3))
                 assertTrue(code in record.blocked.values)
                 assertEquals(original, record.deviceId)
                 assertEquals(1, server.calls(REGISTER).size)
@@ -448,12 +472,13 @@ class MobileAcceptanceTest {
     }
 
     @Test fun `logout or wipe before first mint supersedes the legacy seed on disk`() {
-        for (erase in listOf(false, true)) handset {
+        for (erase in listOf(false, true)) sweep(prepare = {
             evidence = evidence.copy(legacyDeviceId = "legacy-id", cachedToken = ORIGINAL, analyticsUser = "A")
             start(drain = false)
             assertEquals("A", state.session?.userId)
             if (erase) wipe() else logout()
             collecting = true // core's asynchronous preference write was lost
+        }) {
             start()
             assertNull(state.session)
             if (erase) {
@@ -463,8 +488,9 @@ class MobileAcceptanceTest {
                 turn { collection(true) }
             }
             assertEquals("guest", device.state)
-            assertEquals(listOf(REGISTER), calls.map { it.op })
-            assertNull(calls.single().fields.flag("startPaused"))
+            assertEquals(1, server.calls(REGISTER).count { it.answer?.outcome == "applied" })
+            assertTrue(server.calls(REGISTER).all { it.fields.flag("startPaused") == null })
+            assertTrue(calls.all { it.op == REGISTER || it.op == STATE })
         }
     }
 
@@ -487,13 +513,14 @@ class MobileAcceptanceTest {
         }
     }
 
-    @Test fun `failed switch renames intent and restart detaches A without resuming it`() = handset {
+    @Test fun `failed switch renames intent and restart detaches A without resuming it`() = sweep(prepare = {
         start()
         result(identify("A"))
         files.denied += "${env.key}/intent.json"
         assertEquals(Identify.Deferred("storage"), result(identify("B")))
         assertTrue(intents.inspect().stale)
         files.denied.clear()
+    }) {
         start()
         assertEquals("guest", device.state)
         assertEquals(Link.Guest, state.linkState)
@@ -515,7 +542,7 @@ class MobileAcceptanceTest {
         assertFalse(intents.inspect().needsCleanup)
     }
 
-    @Test fun `inaccessible Keystore preserves the session and retries on foreground`() = handset {
+    @Test fun `inaccessible Keystore preserves the session and retries on foreground`() = sweep(prepare = {
         start()
         installations.unavailable = CredentialResult.Inaccessible(InaccessibleReason.TRANSIENT)
         start()
@@ -524,30 +551,58 @@ class MobileAcceptanceTest {
         assertTrue(result(consent("B")) is Subscription.Loaded)
         assertNull(calls.last().request.credential)
         assertTrue(result(consent()) is Subscription.Unavailable)
+    }) {
         installations.unavailable = null
         turn { engine.foreground() }
         assertEquals(1, installations.mints.size)
         assertEquals(Link.Linked("B", true), state.linkState)
     }
 
-    @Test fun `corrupt unconfirmed blob is replaced only after reserving a new device identity`() = handset {
+    @Test fun `corrupt unconfirmed blob is replaced only after reserving a new device identity`() = sweep {
         providerToken = null
         start()
-        assertEquals(Identify.RegistrationRequired, result(identify("A")))
+        turn { identify("A") }
+        assertEquals(Link.RegistrationRequired, state.linkState)
         val first = record.deviceId
         files.inject("${env.key}/credential.bin", "corrupt".encodeToByteArray())
         providerToken = ORIGINAL
         start()
         assertNotEquals(first, record.deviceId)
-        assertEquals(2, installations.mints.size)
-        assertEquals(record.deviceId, server.calls(REGISTER).single().deviceId)
+        assertEquals(listOf(record.deviceId), server.calls(REGISTER).map { it.deviceId }.distinct())
+        assertEquals(listOf(first, record.deviceId), installations.mints.map { it.deviceId })
         assertEquals(Link.Linked("A", true), state.linkState)
         assertTrue(resets.isEmpty())
     }
 
-    @Test fun `three launches over a day escalate a persistently inaccessible alias`() = handset {
+    @Test fun `corrupt record and absent or lost credential retire directly even across crashes`() {
+        for (missing in listOf(true, false)) for (wiping in listOf(true, false)) sweep(prepare = {
+            start()
+            result(identify("A"))
+            if (wiping) wipe() // Journal the barrier, then lose the process before the engine sees it.
+            files.inject("${env.key}/record.json", "corrupt".encodeToByteArray())
+            if (missing) installations.delete() else installations.forgetKey()
+            providerToken = null
+        }) {
+            val before = calls.size
+            val revision = state.intent.revision
+            start()
+            start()
+            assertEquals(before, calls.size)
+            assertEquals(1, installations.mints.size)
+            assertEquals(if (wiping) Phase.REVOKED else Phase.INVALIDATED, record.phase)
+            assertEquals(if (wiping) Deletion.Failed("credential_lost") else Deletion.NotRequested, state.deletion)
+            assertEquals(revision, record.sessionFloor)
+            assertNull(state.session)
+            assertEquals(CredentialResult.NotFound, installations.read())
+            assertArrayEquals("corrupt".encodeToByteArray(),
+                (files.read("${env.key}/record.corrupt") as ReadResult.Ok).value)
+            assertCredentialLostReset()
+        }
+    }
+
+    @Test fun `three launches over a day escalate a persistently inaccessible alias`() = sweep {
         start()
-        result(identify("A"))
+        turn { identify("A") }
         val first = record.deviceId
         installations.unavailable = CredentialResult.Inaccessible(InaccessibleReason.KEY_LOOKUP_NEGATIVE)
         start()
@@ -555,7 +610,7 @@ class MobileAcceptanceTest {
         assertTrue(resets.isEmpty())
         advance(DAY)
         start()
-        assertEquals(listOf(Reset.CREDENTIAL_LOST), resets)
+        assertCredentialLostReset()
         assertEquals(Phase.INVALIDATED, record.phase)
         installations.unavailable = null
         turn { engine.foreground() }
@@ -563,13 +618,15 @@ class MobileAcceptanceTest {
         assertEquals("guest", device.state)
     }
 
-    @Test fun `missing alias never reuses the old device ID with a different secret`() = handset {
+    @Test fun `missing alias never reuses the old device ID with a different secret`() = sweep(prepare = {
         start()
         result(identify("A"))
-        val first = record.deviceId
         installations.forgetKey()
+        providerToken = null
+    }) {
+        val first = record.deviceId
         start()
-        assertEquals(listOf(Reset.CREDENTIAL_LOST), resets)
+        assertCredentialLostReset()
         assertEquals(Phase.INVALIDATED, record.phase)
         turn { rotate() }
         assertNotEquals(first, record.deviceId)
@@ -625,14 +682,16 @@ class MobileAcceptanceTest {
         assertEquals(listOf(REGISTER), calls.map { it.op })
     }
 
-    @Test fun `fetch overtaken by onNewToken cannot undo rotation`() = handset {
+    @Test fun `fetch overtaken by onNewToken cannot undo rotation`() = sweep {
         providerToken = null
         start()
         val old = fetches.single()
         turn { rotate() }
         turn { old(ORIGINAL) }
         assertEquals(ROTATED, device.token)
-        assertEquals(listOf(REGISTER), calls.map { it.op })
+        assertEquals(1, server.calls(REGISTER).count { it.answer?.outcome == "applied" })
+        assertTrue(server.calls(REGISTER).all { it.fields.text("token") == ROTATED })
+        assertTrue(server.calls(TOKEN).isEmpty())
     }
 
     @Test fun `pending auth prompts once on cold start and not on immediate foreground or wakes`() = handset {
@@ -647,6 +706,26 @@ class MobileAcceptanceTest {
         advance(60_000)
         turn { engine.foreground() }
         assertEquals(listOf("A", "A"), authRequests)
+    }
+
+    @Test fun `registration and rotation receipts survive a new session before the restart probe`() {
+        for (op in listOf(REGISTER, TOKEN)) sweep(prepare = {
+            server.hold(op)
+            start()
+            if (op == TOKEN) turn { rotate() }
+            identify("A")
+            assertTrue(server.complete(server.calls(op).single()).success)
+            providerToken = null
+        }) {
+            start()
+            assertEquals(Link.Linked("A", true), state.linkState)
+            assertEquals(MobileHash.sha256(device.token), record.ack?.hash)
+            assertEquals(device.tokenVersion, record.ack?.tokenVersion)
+            assertNotNull(state.inboxFence)
+            turn { engine.provider(device.token) }
+            assertEquals(1, server.calls(REGISTER).size)
+            assertEquals(if (op == TOKEN) 1 else 0, server.calls(TOKEN).size)
+        }
     }
 
     @Test fun `higher token version alongside receipt does not acknowledge or open inbox`() = handset {
@@ -707,7 +786,7 @@ class MobileAcceptanceTest {
     }
 
     @Test fun `future intent or record prevents bootstrap without rewriting files`() {
-        for (name in listOf("intent.json", "record.json")) handset {
+        for (name in listOf("intent.json", "record.json")) sweep {
             start()
             val path = "${env.key}/$name"
             val future = """{"v":99}""".encodeToByteArray()
@@ -717,7 +796,7 @@ class MobileAcceptanceTest {
             assertTrue(blocked is EnvironmentResolution.Unavailable && blocked.futureVersion)
             assertEquals(before, cuts.trace.size)
             assertArrayEquals(future, (files.read(path) as ReadResult.Ok).value)
-            assertEquals(1, calls.size)
+            assertEquals(1, server.calls(REGISTER).count { it.answer?.outcome == "applied" })
         }
     }
 
@@ -738,12 +817,13 @@ class MobileAcceptanceTest {
         assertEquals(ROTATED, device.token)
     }
 
-    @Test fun `two hour standard floor blocks link and token but neither detach nor logout`() = handset {
+    @Test fun `two hour standard floor blocks link and token but neither detach nor logout`() = sweep(prepare = {
         start()
         server.reject(TOKEN, 429, "rate_limited", 7200)
         turn { rotate() }
         turn { identify("A") }
         assertEquals("link_pending", device.state)
+    }) {
         turn { logout() }
         assertEquals("guest", device.state)
         turn { identify("B") }
@@ -790,15 +870,19 @@ class MobileAcceptanceTest {
         assertEquals(2, server.calls(TOKEN).size)
     }
 
-    @Test fun `B durable before death detaches A before sending changed address`() = handset {
+    @Test fun `B durable before death detaches A before sending changed address`() = sweep(prepare = {
         start()
         result(identify("A"))
         identify("B")
+    }) {
         val before = calls.size
         providerToken = ROTATED
         start()
-        assertEquals(listOf(LINK_INTENT, TOKEN, LINK), calls.drop(before).map { it.op })
+        val writes = calls.drop(before).filter { it.op != STATE }
+        assertEquals(listOf(LINK_INTENT, TOKEN, LINK), writes.map { it.op }.distinct())
+        assertEquals(3, writes.count { it.answer?.outcome == "applied" })
         assertEquals("B", device.user)
+        assertEquals(ROTATED, device.token)
     }
 
     @Test fun `credential reconciliation preserves safety work backoff after the initial replacement`() = handset {
@@ -836,18 +920,20 @@ class MobileAcceptanceTest {
         assertEquals("guest", device.state)
     }
 
-    @Test fun `backed off B detach never rotates onto A`() = handset {
+    @Test fun `backed off B detach never rotates onto A`() = sweep(prepare = {
         start()
         result(identify("A"))
         server.reject(LINK_INTENT, 503, "policy_unavailable", 60)
         turn { identify("B") }
+    }) {
         turn { rotate() }
         advance(59_999)
         assertEquals("A", device.user)
         assertEquals(ORIGINAL, device.token)
         assertTrue(server.calls(TOKEN).isEmpty())
         advance(1)
-        assertEquals(listOf(LINK_INTENT, TOKEN, LINK), calls.takeLast(3).map { it.op })
+        val writes = calls.filter { it.at == 60_000L && it.answer?.outcome == "applied" }
+        assertEquals(listOf(LINK_INTENT, TOKEN, LINK), writes.map { it.op })
         assertEquals("B", device.user)
         assertEquals(ROTATED, device.token)
     }
@@ -868,17 +954,22 @@ class MobileAcceptanceTest {
     }
 
     @Test fun `first registration collision preserves session and second refusal blocks`() {
-        for (count in 1..2) handset {
+        for (persistent in listOf(false, true)) sweep {
             providerToken = null
             start()
-            result(identify("A"))
-            server.reject(REGISTER, 401, "installation_invalid", count = count)
+            turn { identify("A") }
+            server.reject(REGISTER, 401, "installation_invalid", count = if (persistent) 8 else 1)
             turn { rotate() }
-            assertEquals(2, installations.mints.size)
-            assertEquals(2, server.calls(REGISTER).map { it.deviceId }.distinct().size)
+            val ids = server.calls(REGISTER).map { it.deviceId }.distinct()
+            assertEquals(ids, installations.mints.map { it.deviceId })
+            // A one-off rejection lost before journaling permits a successful replay
+            // of the first ID. A persistent collision must stop after one replacement.
+            if (cuts.crashed && !persistent) assertTrue(ids.size in 1..2) else assertEquals(2, ids.size)
             assertEquals("A", state.session?.userId)
-            if (count == 1) assertEquals("A", device.user)
-            else assertTrue("device_occupied" in record.blocked.values)
+            if (persistent) {
+                assertTrue("device_occupied" in record.blocked.values)
+                if (!cuts.crashed) assertEquals(2, server.calls(REGISTER).size)
+            } else assertEquals("A", device.user)
         }
     }
 
@@ -912,55 +1003,63 @@ class MobileAcceptanceTest {
         }
     }
 
-    @Test fun `leaving environment bounds disabled responses before handing off removal`() = handset {
+    @Test fun `leaving environment bounds disabled responses before handing off removal`() = sweep {
         start()
         server.reject(WIPE, 403, "mobile_not_enabled", count = 20)
         start(leaving = true)
         advance(DAY)
-        assertEquals(12, server.calls(WIPE).size)
+        // At most one extra refusal can be lost before its counter is durable.
+        assertTrue(server.calls(WIPE).size in 12..(if (cuts.crashed) 13 else 12))
         assertTrue(record.removing)
         assertEquals("mobile_not_enabled", removals.last())
     }
 
-    @Test fun `corrupt intent decommissions using the recorded installation before handing off`() = handset {
+    @Test fun `corrupt intent decommissions using the recorded installation before handing off`() = sweep {
         start()
-        result(identify("A"))
+        turn { identify("A") }
         val id = record.deviceId
         files.inject("${env.key}/intent.json", "corrupt".encodeToByteArray())
         start()
         assertTrue(server.device(id).revoked)
-        assertEquals(id, server.calls(WIPE).single().deviceId)
+        assertEquals(listOf(id), server.calls(WIPE).map { it.deviceId }.distinct())
+        assertEquals(1, server.calls(WIPE).count { it.answer?.outcome == "applied" })
         assertTrue(record.removing)
         assertEquals("confirmed", removals.last())
     }
 
-    @Test fun `two guest cancel IDs, second hits cancellation capacity and waits sixty seconds`() = handset {
+    @Test fun `two guest cancel IDs, second hits cancellation capacity and waits sixty seconds`() = sweep(prepare = {
         start()
         repeat(1023) { device.cancelled += "previous-$it" }
         val live = List(2) { UUID.randomUUID().toString() }
         val sentAt = record.ack!!.at
         assertTrue(records.write(record.copy(outstanding = live.associateWith { IntentKey(0, sentAt) })))
         start(drain = false)
+    }) {
+        val live = record.outstanding.keys.toList()
         turn { logout() }
-        assertEquals(live, server.calls(UNLINK).map { it.request.cancelIntent })
+        assertEquals(live, server.calls(UNLINK).map { it.request.cancelIntent }.distinct())
         assertEquals("guest_unavailable", server.calls(UNLINK).last().answer?.code)
         advance(59_999)
         assertEquals(Link.Unlinking, state.linkState)
         advance(1)
         assertEquals(STATE, calls.last().op)
+        assertEquals(60_000L, calls.last().at)
         assertEquals(Link.Guest, state.linkState)
         assertTrue(record.outstanding.isEmpty())
     }
 
-    @Test fun `record missing with readable credential probes then deletes before re-enrollment`() = handset {
+    @Test fun `record missing with readable credential probes then deletes before re-enrollment`() = sweep(prepare = {
         start()
         result(identify("A"))
-        val old = record.deviceId
         files.delete("${env.key}/record.json")
+        providerToken = null
+    }) {
+        val old = record.deviceId
         val before = calls.size
         start()
-        assertEquals(listOf(STATE, WIPE), calls.drop(before).map { it.op })
-        assertEquals(listOf(Reset.CREDENTIAL_LOST), resets)
+        assertEquals(listOf(STATE, WIPE), calls.drop(before).map { it.op }.distinct())
+        assertEquals(1, server.calls(WIPE).count { it.answer?.outcome == "applied" })
+        assertCredentialLostReset()
         assertTrue(server.device(old).revoked)
         turn { rotate() }
         assertNotEquals(old, record.deviceId)

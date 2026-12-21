@@ -38,6 +38,7 @@ internal object MobileScheduler {
         val barrier = r.barrier
         if (barrier != null && (r.wiping || !barrier.parked)) return safety(r, barrier, now)
         if (safetyOnly || r.credentialHealth != null) return Action.Idle
+        r.configurationBlock?.remaining(now)?.takeIf { it > 0 }?.let { return Action.Sleep(it) }
 
         val observed = r.observed?.takeIf { it.retirementEpoch == r.retirementEpoch }
         val provider = observed != null && observed.provider && observed.launchId == launchId
@@ -57,7 +58,6 @@ internal object MobileScheduler {
             return if (standard > 0L) Action.Sleep(standard) else Action.Probe(null)
         }
         if (!collection || ordinaryParked) return Action.Idle
-        r.configurationBlock?.remaining(now)?.takeIf { it > 0 }?.let { return Action.Sleep(it) }
 
         // A floor postpones only the candidate that uses it. Keep looking for independent work.
         var wake: Action.Sleep? = null

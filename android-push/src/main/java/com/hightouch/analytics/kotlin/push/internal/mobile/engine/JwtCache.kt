@@ -9,6 +9,7 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.MobileClock
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileHash
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.jsonObjectOrNull
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -28,11 +29,13 @@ internal class JwtCache(
     private var session: JwtState? = null
     private val pending = mutableMapOf<RequestKey, CompletableDeferred<String?>>()
     private val notices = mutableSetOf<Notice>()
+    private var notifiedHandler: WeakReference<HightouchPushAuthHandler>? = null
 
     @Synchronized
     fun clear() {
         session?.invalidate()
         session = null
+        notices.clear()
         val old = pending.values.toList()
         pending.clear()
         old.forEach { it.complete(null) }
@@ -80,6 +83,10 @@ internal class JwtCache(
 
     fun wasLinkTried(snapshot: ConsentSnapshot, jwt: String): Boolean =
         snapshot.sameSession(host.consentSnapshot()) && snapshot.userId?.let { state(snapshot, it).tried(jwt) } == true
+
+    fun markVerificationOff(snapshot: ConsentSnapshot) {
+        snapshot.userId?.let { state(snapshot, it).verificationOff = true }
+    }
 
     internal fun current(snapshot: ConsentSnapshot, state: JwtState): Boolean {
         val now = host.consentSnapshot()
@@ -205,7 +212,13 @@ internal class JwtCache(
                     now.wipePending || now.logoutPending || now.retired ||
                     snapshot.installationGeneration != now.installationGeneration)
             ) return@postMain
-            if (!synchronized(notices) { notices.add(key) }) return@postMain
+            synchronized(this) {
+                if (notifiedHandler?.get() !== target) {
+                    notices.clear()
+                    notifiedHandler = WeakReference(target)
+                }
+                if (!notices.add(key)) return@postMain
+            }
             try {
                 target.onAuthenticationFailed(
                     HightouchPushAuthFailure(userId, error, operation, disposition, snapshot.linkPending),
@@ -229,10 +242,11 @@ internal class JwtState(val subject: String, val sessionId: String?) {
         private set
     private val rejected = mutableMapOf<String, JwtError>()
     private val tried = mutableSetOf<String>()
+    @Volatile var verificationOff = false
     private val lastRequest = mutableMapOf<Class<*>, Long>()
 
     @Synchronized fun markTried(jwt: String) { tried.add(MobileHash.sha256(jwt)) }
-    @Synchronized fun tried(jwt: String) = MobileHash.sha256(jwt) in tried
+    @Synchronized fun tried(jwt: String) = verificationOff || MobileHash.sha256(jwt) in tried
     @Synchronized fun rejection(jwt: String) = rejected[MobileHash.sha256(jwt)]
     @Synchronized fun finished(kind: Class<*>, elapsed: Long) { lastRequest[kind] = elapsed }
     @Synchronized fun recent(kind: Class<*>, elapsed: Long) =
@@ -284,7 +298,9 @@ internal class JwtAttempt(
         private set
     private var started = false
     private var refreshed = false
-    private var automatic = false
+    // A recovered replay may enter rejected() straight from its evidence probe.
+    // Only an explicit initial() may bypass the automatic request cooldown.
+    private var automatic = true
 
     suspend fun initial(block: JwtError? = null, automatic: Boolean = false, ask: Boolean = true): String? {
         if (!cache.current(snapshot, state)) return null
@@ -301,9 +317,9 @@ internal class JwtAttempt(
             if (started) return state.token
             started = true
             this.automatic = automatic
-            if (!ask) return state.token
             generation = state.generation
             reason = when {
+                state.token == null && !ask -> return null
                 state.token == null && block != null -> Reason.Rejected(block)
                 state.token == null -> Reason.Initial
                 cache.expiring(state.exp) -> Reason.Expiring

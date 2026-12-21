@@ -14,7 +14,9 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.installation.Installa
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.*
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -37,6 +39,7 @@ internal class MobileSyncEngine(
     initial: MobileState,
     private var corrupt: Boolean = false,
     private val retry: RetryPolicy = RetryPolicy(),
+    @Volatile private var handoffPending: Boolean = false,
 ) : ConsentHost {
     @Volatile var host = host
     @Volatile var state = initial
@@ -52,48 +55,50 @@ internal class MobileSyncEngine(
     @Volatile private var credential: InstallationCredential? = null
     @Volatile private var ordinary: Job? = null
     @Volatile private var pendingToken: TokenObservation? = null
-    @Volatile private var explicitAuth = false
-    @Volatile private var authTrigger = false
-    @Volatile private var reverify: String? = null
-    @Volatile private var unblock = false
-    @Volatile private var unpark = false
+    private enum class AuthTrigger { AUTOMATIC, EXPLICIT }
+    private val authTrigger = AtomicReference<AuthTrigger?>()
+    private val reverify = AtomicReference<String?>()
+    private val unblock = AtomicBoolean()
+    private val unpark = AtomicBoolean()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val slot = Mutex()
     private val ready = CompletableDeferred<Unit>()
     private val records = MobileRecordStore(files, initial.intent.environment.key)
+    private val index = MobileIndexStore(files)
     private val intents = IntentStore(files, initial.intent.environment.key)
     private val epoch = AtomicLong()
-    private val jwts = JwtCache(this, clock, scope, host.post, { this.host.auth }, host.report)
+    private val jwts = JwtCache(this, clock, scope, { this.host.post(it) }, { this.host.auth }, { this.host.report(it) })
     private val subscriptions = ConsentCoordinator(this, scope, jwts, clock)
     private val waiters = ConcurrentLinkedQueue<Pair<String, CompletableDeferred<Identify>>>()
     private val failures = mutableMapOf<Pool, Int>()
     private var timer: Job? = null
     private var attempts = 0
+    private var regionUnsupported = false
+    private var reportedDisabled = false
     private var missingRetry = true
     @Volatile private var needsResolution = true
     private var launchProbe = initial.record.phase == Phase.CONFIRMED
     private var requestedRotation = false
-    private var fetchAfterStart = false
+    private var initialFetchDone = false
     private val launchEpoch = initial.record.retirementEpoch
     private var cleanupScheduled = false
     private val r get() = state.record
     private val enabled get() = scope.isActive && host.enabled()
     private val collection get() = state.intent.collectionOffRevision == 0L && host.collection()
     private val synchronizedState get() = state.durable && !storageError && state.intent.revision == r.appliedRevision
-    val pending get() = state.let { it.wipe || it.logout || it.leaving || it.record.wiping }
+    val pending get() = handoffPending || state.let { it.wipe || it.logout || it.leaving || it.record.wiping }
     val waitMillis get() = r.floors[Pool.SAFETY]?.remaining(clock.now()) ?: 0L
 
     fun start(preInitToken: String? = null) {
         if (preInitToken != null) observe(preInitToken, false, null, initial = true)
-        authTrigger = true
-        fetchAfterStart = !ready.isCompleted
-        unpark = true
+        authTrigger.compareAndSet(null, AuthTrigger.AUTOMATIC)
+        unpark.set(true)
         trigger(reconcile = true)
     }
 
     fun foreground() {
-        authTrigger = true
-        unpark = true
+        authTrigger.compareAndSet(null, AuthTrigger.AUTOMATIC)
+        unpark.set(true)
         trigger(reconcile = true, fetch = true)
     }
 
@@ -117,13 +122,14 @@ internal class MobileSyncEngine(
             val elapsedNanos = System.nanoTime() - start
             slowestWrite = maxOf(slowestWrite, elapsedNanos / 1_000_000)
             if (elapsedNanos > 200_000_000L) writesOver200Millis++
+            if (wipe) pendingToken = null
             state = MobileState(next, old.record, durable, pendingToken?.hash)
             old
         }
         if (before.session != state.session || wipe || before.intent.logoutRevision != state.intent.logoutRevision) {
             epoch.incrementAndGet()
             jwts.clear()
-            reverify = null
+            reverify.set(null)
         }
         ordinary?.cancel()
         if (!state.durable && before.durable) host.report("Push intent could not be stored")
@@ -142,15 +148,14 @@ internal class MobileSyncEngine(
         val supplied = jwt != null && jwts.setJwt(userId, jwt)
         if (supplied && current.linked && current.record.snapshot?.linkVerified == false &&
             !jwts.wasLinkTried(consentSnapshot(), requireNotNull(jwt))
-        ) reverify = session.id
-        explicitAuth = true
-        authTrigger = true
-        unblock = true
-        unpark = true
+        ) reverify.set(session.id)
+        authTrigger.set(AuthTrigger.EXPLICIT)
+        unblock.set(true)
+        unpark.set(true)
         when {
             !current.durable -> result.complete(Identify.Deferred("storage"))
             current.wipe || current.record.wiping -> result.complete(Identify.Deferred("wipe_pending"))
-            current.linked && reverify == null -> result.complete(Identify.Linked(current.record.snapshot!!.linkVerified))
+            current.linked && reverify.get() == null -> result.complete(Identify.Linked(current.record.snapshot!!.linkVerified))
             else -> {
                 val waiter = session.id to result
                 waiters.add(waiter)
@@ -167,10 +172,9 @@ internal class MobileSyncEngine(
     fun setJwt(userId: String, jwt: String) {
         if (!jwts.setJwt(userId, jwt)) return
         if (state.linked && r.snapshot?.linkVerified == false && !jwts.wasLinkTried(consentSnapshot(), jwt)) {
-            reverify = state.session?.id
+            reverify.set(state.session?.id)
         }
-        explicitAuth = true
-        authTrigger = true
+        authTrigger.set(AuthTrigger.EXPLICIT)
         trigger()
     }
 
@@ -183,13 +187,12 @@ internal class MobileSyncEngine(
         }
         if (identity == epoch.get()) epoch.incrementAndGet()
         jwts.clear()
-        unblock = true
-        unpark = true
+        unblock.set(true)
+        unpark.set(true)
     }
 
     fun wipe() {
         mutate(wipe = true) { it.intent.wipe() }
-        pendingToken = null
     }
 
     fun collection(enabled: Boolean) {
@@ -200,27 +203,28 @@ internal class MobileSyncEngine(
     fun provider(token: String, explicit: Boolean = false) = observe(token, explicit, null)
 
     private fun observe(token: String, explicit: Boolean, fetch: Pair<Long, Long>?, initial: Boolean = false) {
-        if (!MobileValidation.token(token) || !scope.isActive || state.leaving || state.wipe || r.wiping) return
-        synchronized(this) {
+        if (!MobileValidation.token(token)) return
+        synchronized(IntentStore.lock) {
+            val view = state
+            if (!scope.isActive || view.leaving || view.wipe || view.record.wiping) return
+            val observedEpoch = view.record.retirementEpoch
             // A refresh may have reached the published binding while initialize was opening messages.
-            if (initial && (pendingToken != null || r.retirementEpoch != launchEpoch)) return
-            if (fetch != null && (r.retirementEpoch != fetch.second ||
+            if (initial && (pendingToken != null || observedEpoch != launchEpoch)) return
+            if (fetch != null && (observedEpoch != fetch.second ||
                     sequence.get() != fetch.first && pendingToken?.token != token)
             ) return
-            val migration = state.intent.migration
+            val migration = view.intent.migration
             if (fetch != null && migration?.looksRestored == true && migration.legacyToken == token &&
-                r.phase != Phase.CONFIRMED
+                view.record.phase != Phase.CONFIRMED
             ) return
             pendingToken = TokenObservation(token, true, sequence.incrementAndGet(), launchId,
-                bindingEpoch, r.retirementEpoch, explicit)
+                bindingEpoch, observedEpoch, explicit)
             // A link response can arrive before the engine folds this observation into its record.
             // Close the previous inbox fence immediately, including for an in-flight inbox response.
-            synchronized(IntentStore.lock) {
-                state = MobileState(state.intent, r, state.durable, pendingToken?.hash)
-            }
+            state = MobileState(view.intent, view.record, view.durable, pendingToken?.hash)
             host.saveToken(token)
         }
-        if (explicit) unblock = true
+        if (explicit) unblock.set(true)
         if (!initial) trigger(provider = true)
     }
 
@@ -240,9 +244,19 @@ internal class MobileSyncEngine(
         scope.launch {
             try {
                 if (reconcile && pending && enabled) host.enqueue(false)
-                if (fetch && atEpoch == r.retirementEpoch) fetch()
-                if (!safetyOnly && (reconcile || provider || explicitAuth || unblock)) attempts = 0
-                slot.withLock { runPasses(safetyOnly) }
+                if (!safetyOnly && (reconcile || provider || authTrigger.get() == AuthTrigger.EXPLICIT || unblock.get())) {
+                    attempts = 0
+                }
+                slot.withLock {
+                    runPasses(safetyOnly, fetch && atEpoch == r.retirementEpoch)
+                    // Host gates can close without scheduling a new pass, even mid-await.
+                    if (waiters.isNotEmpty()) when {
+                        !state.durable -> settle(Identify.Deferred("storage"))
+                        r.removing -> settle(Identify.Deferred("wipe_pending"))
+                        !enabled || !collection -> settle(Identify.Deferred("collection_disabled"))
+                        !safetyOnly && synchronizedState && authTrigger.get() == null -> settle(Identify.Deferred("retry"))
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -264,7 +278,10 @@ internal class MobileSyncEngine(
         }
         storageError = false
         val before = synchronized(IntentStore.lock) {
-            state.also { state = MobileState(it.intent, next, it.durable, pendingToken?.hash) }
+            state.also {
+                if (it.record.retirementEpoch != next.retirementEpoch) pendingToken = null
+                state = MobileState(it.intent, next, it.durable, pendingToken?.hash)
+            }
         }
         val previous = before.record.barrier
         val barrier = next.barrier
@@ -299,9 +316,18 @@ internal class MobileSyncEngine(
         }
     }
 
-    private suspend fun runPasses(safetyOnly: Boolean) {
+    private suspend fun runPasses(safetyOnly: Boolean, fetchRequested: Boolean) {
         if (!state.durable) mutate(stale = false) { it.intent }
         if (!state.durable) return
+        if (handoffPending) {
+            if (!records.write(r) || !index.completeHandoff()) {
+                host.report("Push deletion handoff unavailable")
+                settle(Identify.Deferred("storage"))
+                schedule(5_000, safetyOnly)
+                return
+            }
+            handoffPending = false
+        }
         if (r.removing) {
             host.remove(r.deletion ?: "state_unreadable", state.wipe)
             return
@@ -312,23 +338,21 @@ internal class MobileSyncEngine(
             return
         }
         ready.complete(Unit)
-        if (fetchAfterStart) {
-            fetchAfterStart = false
-            if (launchEpoch == r.retirementEpoch) fetch()
+        if (!safetyOnly && (fetchRequested || !initialFetchDone)) {
+            initialFetchDone = true
+            if (fetchRequested || launchEpoch == r.retirementEpoch) fetch()
         }
         while (scope.isActive) {
             val now = clock.now()
             var next = state.merge()
-            if (unpark) {
-                unpark = false
+            if (unpark.getAndSet(false)) {
                 if (next.barrier?.parked == true) next = next.copy(barrier = next.barrier.copy(parked = false))
             }
-            if (unblock) {
-                unblock = false
+            if (unblock.getAndSet(false)) {
                 next = next.copy(blocked = emptyMap(), conflicts = emptyMap())
             }
-            if (reverify != null && next.session?.id == reverify) {
-                reverify = null
+            val requested = reverify.get()
+            if (requested != null && next.session?.id == requested && reverify.compareAndSet(requested, null)) {
                 next = next.copy(linkedSession = null)
             }
             val token = pendingToken
@@ -355,10 +379,10 @@ internal class MobileSyncEngine(
                 requestedRotation = true
                 fetch()
             }
-            if (!safetyOnly && !readyForLink()) return
+            if (!safetyOnly && !regionUnsupported && r.configurationBlock == null && !readyForLink()) return
             val metadata = host.metadata()
             val action = MobileScheduler.next(r, now, enabled, collection, launchId, metadata,
-                host.heartbeatMillis, safetyOnly, attempts >= RetryPolicy.MAX_ORDINARY_ATTEMPTS)
+                host.heartbeatMillis, safetyOnly || regionUnsupported, attempts >= RetryPolicy.MAX_ORDINARY_ATTEMPTS)
             when (action) {
                 Action.FinishLogout -> if (!finishLogout()) return
                 Action.FinishWipe -> if (!finishWipe("confirmed")) return
@@ -436,9 +460,11 @@ internal class MobileSyncEngine(
             Resolution.REMINT -> mint(base, discardLostCredential = true)
             Resolution.CONTINUE_MINT, Resolution.DELETE_AND_CONTINUE_MINT -> mint(base, resume = true)
             Resolution.RETIRED -> installations.delete() && commit(base)
-            Resolution.CONFIRM_WIPE -> commit(base) && legacyCleanup() && finishWipe("confirmed")
-            Resolution.FAIL_WIPE -> commit(base) && legacyCleanup() && finishWipe("credential_lost")
-            Resolution.INVALIDATE -> commit(base) && invalidate(Reset.CREDENTIAL_LOST)
+            // Never replace corrupt evidence with the default MINTING record, even briefly.
+            // A crash must leave either the original evidence or a terminal session floor.
+            Resolution.CONFIRM_WIPE -> retire("confirmed", null, base)
+            Resolution.FAIL_WIPE -> retire("credential_lost", Reset.CREDENTIAL_LOST, base)
+            Resolution.INVALIDATE -> retire(null, Reset.CREDENTIAL_LOST, base)
         }
         if (ok) {
             corrupt = false
@@ -491,9 +517,8 @@ internal class MobileSyncEngine(
         return retire(outcome, reset)
     }
 
-    private fun retire(outcome: String?, reset: Reset?): Boolean {
+    private fun retire(outcome: String?, reset: Reset?, old: MobileRecord = r): Boolean {
         val view = state
-        val old = view.record
         val revoked = outcome != null && (view.wipe || view.leaving)
         val phase = if (revoked) Phase.REVOKED else Phase.INVALIDATED
         val floor = if (revoked) maxOf(old.sessionFloor, view.intent.wipeRevision) else old.appliedRevision
@@ -511,9 +536,9 @@ internal class MobileSyncEngine(
         if (!commit(tombstone)) return false
         epoch.incrementAndGet()
         jwts.clear()
-        pendingToken = null
         credential = null
-        if (reset != null) host.post { if (scope.isActive) host.auth?.onInstallationReset(reset) }
+        if (reset != null && !view.leaving) host.post { if (scope.isActive) host.auth?.onInstallationReset(reset) }
+        if (revoked && !legacyCleanup()) return false
         if (view.leaving) {
             host.remove(outcome ?: "credential_lost", view.wipe)
             return false
@@ -527,7 +552,7 @@ internal class MobileSyncEngine(
         val old = r.legacyCleanup
         if (old.state == "done" || old.state == "unavailable") return true
         if (old.state == "emitted" && old.emittedLaunchId == launchId) return true
-        val stopping = r.wiping || state.leaving
+        val stopping = r.wiping || state.leaving || r.phase == Phase.REVOKED
         val confirmed = r.observed?.takeIf { it.hash == r.ack?.hash && r.ack?.tokenVersion == r.snapshot?.tokenVersion }
         if (confirmed == null && !stopping) return true
         val token = if (migration.legacyDeviceId != null) migration.legacyToken ?: confirmed?.token
@@ -555,13 +580,15 @@ internal class MobileSyncEngine(
 
     private suspend fun readyForLink(): Boolean {
         val error = jwtError(r.authBlock) ?: return true
-        if (!authTrigger || r.barrier != null || !collection || state.session == null || r.evidence) return true
+        if (r.barrier != null || !collection || state.session == null || r.evidence) return true
+        val trigger = authTrigger.getAndSet(null) ?: return true
         val snapshot = consentSnapshot()
-        val automatic = !explicitAuth
-        authTrigger = false
-        explicitAuth = false
-        val jwt = jwts.link(snapshot).initial(error, automatic)
+        if (snapshot.sessionId == null || !synchronizedState) return false
+        val automatic = trigger == AuthTrigger.AUTOMATIC
+        val auth = jwts.link(snapshot)
+        val jwt = auth.initial(error, automatic)
         if (!synchronizedState || !enabled || !collection || !snapshot.sameSession(consentSnapshot())) return false
+        auth.blockedError?.let { return rejectLink(null, it) }
         if (jwt == null && !(automatic && missingRetry && error == JwtError.MISSING)) {
             jwts.notifyLink(snapshot, error)
             return true
@@ -570,10 +597,12 @@ internal class MobileSyncEngine(
         return commit(r.copy(authBlock = null))
     }
 
-    private suspend fun exchange(request: MobileRequest, safety: Boolean): MobileResponse? {
-        if (!enabled || !synchronizedState || !safety && !collection) return null
+    private suspend fun exchange(
+        request: MobileRequest, safety: Boolean, allowCollectionOff: Boolean = safety,
+    ): MobileResponse? {
+        if (!enabled || !synchronizedState || !allowCollectionOff && !collection) return null
         val call = scope.async(start = CoroutineStart.LAZY) {
-            if (!enabled || !synchronizedState || !safety && !collection) null else transport.send(request)
+            if (!enabled || !synchronizedState || !allowCollectionOff && !collection) null else transport.send(request)
         }
         if (!safety) ordinary = call
         return try {
@@ -593,11 +622,13 @@ internal class MobileSyncEngine(
         val safety = op == Operation.WIPE || op == Operation.UNLINK
         val secret = credential ?: return false
         val snapshot = consentSnapshot()
+        if (!synchronizedState || op == Operation.LINK && snapshot.sessionId == null) return false
         val auth = if (op == Operation.LINK) jwts.link(snapshot) else null
-        val jwt = auth?.initial(automatic = !explicitAuth, ask = authTrigger)
+        val trigger = if (auth != null) authTrigger.getAndSet(null) else null
+        val jwt = auth?.initial(automatic = trigger != AuthTrigger.EXPLICIT, ask = trigger != null)
         if (auth != null) {
-            authTrigger = false
-            explicitAuth = false
+            if (!snapshot.sameSession(consentSnapshot())) return false
+            auth.blockedError?.let { return rejectLink(null, it) }
             if (!auth.canSend(jwt)) return false
         }
         if (!synchronizedState || !enabled || !safety && !collection) return false
@@ -625,11 +656,7 @@ internal class MobileSyncEngine(
             failures.remove(pool(op))
             if (op == Operation.WIPE) return finishWipe("confirmed")
             if (!complete(response, attempt)) return false
-            if (op == Operation.LINK && state.linked) {
-                val warning = jwtError(response.warning)
-                if (warning != null) jwts.notifyLink(consentSnapshot(), warning, warning = true)
-                settle(Identify.Linked(r.snapshot!!.linkVerified, warning))
-            }
+            if (op == Operation.LINK) linked(snapshot, jwt, response)
             return true
         }
         if (safety) return safetyDecision(SafetyOutcomes.failure(r, response, clock.now()), response)
@@ -640,31 +667,54 @@ internal class MobileSyncEngine(
                 auth.rejected(jwt, error, ask = false)
                 return commit(r.withAttempt(attempt.copy(rejected = error.code)))
             }
-            val retryJwt = auth.rejected(jwt, error)
-            if (!synchronizedState || !snapshot.sameSession(consentSnapshot())) return false
-            if (retryJwt != null && auth.canSend(retryJwt) && enabled && collection) {
-                jwts.markLinkTried(snapshot, retryJwt)
-                val retried = exchange(AttemptResolver.request(r, attempt, secret, retryJwt), false) ?: return false
-                if (!synchronizedState || !enabled || !collection) return false
-                if (retried.success) {
-                    if (!complete(retried, attempt)) return false
-                    val warning = jwtError(retried.warning)
-                    if (warning != null) jwts.notifyLink(consentSnapshot(), warning, true)
-                    if (state.linked) settle(Identify.Linked(r.snapshot!!.linkVerified, warning))
-                    return true
-                }
-                val rejection = jwtError(retried.code)
-                if (rejection == null || retried.status == 503) return failure(attempt, retried)
-                auth.rejected(retryJwt, rejection, ask = false)
-                return rejectLink(attempt, rejection)
+            // A callback may outlive the collection gate or the process. Do not let a
+            // passive wake turn a definitive rejection into an unauthenticated send.
+            if (!commit(r.withAttempt(attempt.copy(uncertain = false)).copy(authBlock = error.code))) {
+                auth.rejected(jwt, error, ask = false)
+                return false
             }
-            return rejectLink(attempt, error)
+            return retryLink(snapshot, attempt, auth, jwt, error)
         }
         return failure(attempt, response)
     }
 
-    private fun rejectLink(attempt: Attempt, error: JwtError): Boolean {
-        if (!commit(r.withAttempt(attempt.copy(uncertain = false)).copy(authBlock = error.code))) return false
+    private fun linked(snapshot: ConsentSnapshot, jwt: String?, response: MobileResponse) {
+        if (!state.linked || !snapshot.sameSession(consentSnapshot())) return
+        val warning = jwtError(response.warning)
+        val verified = r.snapshot!!.linkVerified
+        if (jwt != null && !verified && response.warning == null) jwts.markVerificationOff(snapshot)
+        if (warning != null) jwts.notifyLink(snapshot, warning, warning = true)
+        settle(Identify.Linked(verified, warning))
+    }
+
+    private suspend fun retryLink(
+        snapshot: ConsentSnapshot, attempt: Attempt, auth: JwtAttempt, jwt: String?, error: JwtError,
+    ): Boolean {
+        val secret = credential ?: return false
+        val retryJwt = auth.rejected(jwt, error)
+        if (!synchronizedState || !enabled || !collection || !snapshot.sameSession(consentSnapshot())) return false
+        if (retryJwt == null || !auth.canSend(retryJwt)) return rejectLink(attempt, auth.blockedError ?: error)
+        val retry = attempt.copy(sent = clock.now(), uncertain = true, rejected = null)
+        if (!commit(r.withAttempt(retry).copy(authBlock = null))) return false
+        jwts.markLinkTried(snapshot, retryJwt)
+        val retried = exchange(AttemptResolver.request(r, retry, secret, retryJwt), false) ?: return false
+        if (!synchronizedState || !enabled || !collection) return false
+        if (retried.success) {
+            failures.remove(pool(retry.operation))
+            if (!complete(retried, retry)) return false
+            linked(snapshot, retryJwt, retried)
+            return true
+        }
+        val rejection = jwtError(retried.code)
+        if (rejection == null || retried.status == 503) return failure(retry, retried)
+        auth.rejected(retryJwt, rejection, ask = false)
+        return rejectLink(retry, rejection)
+    }
+
+    private fun rejectLink(attempt: Attempt?, error: JwtError): Boolean {
+        val base = if (attempt == null) r else r.withAttempt(attempt.copy(uncertain = false, rejected = null))
+        if (!commit(base.copy(authBlock = error.code))) return false
+        if (!synchronizedState || !enabled || !collection) return false
         jwts.notifyLink(consentSnapshot(), error)
         settle(Identify.AuthenticationFailed(error))
         return true
@@ -682,6 +732,11 @@ internal class MobileSyncEngine(
         } else if (updated.snapshot != r.snapshot) {
             updated = updated.copy(blocked = emptyMap(), conflicts = emptyMap())
         }
+        // If we die waiting for the rejection refresh, a new process must not send
+        // the previously rejected operation without a fresh credential.
+        if (attempt?.rejected != null && updated.attempts[Operation.LINK]?.key == attempt.key) {
+            updated = updated.copy(authBlock = attempt.rejected)
+        }
         return commit(updated)
     }
 
@@ -689,15 +744,19 @@ internal class MobileSyncEngine(
         val before = r
         val safety = before.barrier != null && before.barrier.parked.not()
         val request = AttemptResolver.probe(before, credential ?: return false, attempt?.key)
-        val response = exchange(request, safety || before.needsGuestUnsubscribeProbe) ?: return false
+        val response = exchange(request, safety, safety || before.needsGuestUnsubscribeProbe) ?: return false
         if (!synchronizedState || !enabled) return false
         if (response.success) {
             failures.remove(Pool.STANDARD)
             if (!complete(response, attempt)) return false
             if (safety) return safetyDecision(SafetyOutcomes.afterProbe(before, r, clock.now()), response)
             val rejected = jwtError(attempt?.rejected)
-            if (attempt != null && rejected != null && !state.linked && r.session?.id == attempt.sessionId) {
-                return rejectLink(attempt, rejected)
+            if (attempt != null && rejected != null && !state.linked &&
+                r.attempts[Operation.LINK]?.key == attempt.key && state.session?.id == attempt.sessionId
+            ) {
+                val snapshot = consentSnapshot()
+                if (!synchronizedState || !collection || snapshot.sessionId == null) return false
+                return retryLink(snapshot, attempt, jwts.link(snapshot), null, rejected)
             }
             return true
         }
@@ -716,8 +775,17 @@ internal class MobileSyncEngine(
         if (safety && !response.ambiguous && response.status != 429 && response.status != 503) {
             return safetyDecision(SafetyOutcomes.failure(r, response, clock.now()), response)
         }
-        if (!safety) attempts++
-        return backoff(r, Pool.STANDARD, response)
+        var next = r
+        if (!safety) {
+            attempts++
+            configurationFailure(r, response.code)?.let { return it }
+            // A failed conflict probe consumes a cycle too. Preserve the retry floor
+            // even on the last cycle, since it applies across inputs.
+            if (attempt != null && attempt.conflict in setOf("stale_link", "stale_token", "idempotency_conflict")) {
+                next = countConflict(attempt, requireNotNull(attempt.conflict))
+            }
+        }
+        return backoff(next, Pool.STANDARD, response)
     }
 
     private fun safetyDecision(decision: SafetyDecision, response: MobileResponse): Boolean = when (decision) {
@@ -746,12 +814,37 @@ internal class MobileSyncEngine(
         return commit(base.copy(floors = base.floors + (pool to Wait(now, millis))))
     }
 
-    private fun block(fingerprint: String, code: String, op: Operation? = null): Boolean {
+    private fun blocked(fingerprint: String, code: String, op: Operation?): MobileRecord {
         host.report("Push operation blocked: $code")
-        return commit(r.copy(
+        return r.copy(
             attempts = if (op == null) r.attempts else r.attempts - op,
             blocked = (r.blocked + (fingerprint to code)).toList().takeLast(32).toMap(),
-        ))
+        )
+    }
+
+    private fun block(fingerprint: String, code: String, op: Operation? = null) =
+        commit(blocked(fingerprint, code, op))
+
+    private fun countConflict(attempt: Attempt, code: String): MobileRecord {
+        val count = (r.conflicts[attempt.fingerprint] ?: 0) + 1
+        if (count >= if (code == "idempotency_conflict") 2 else RetryPolicy.MAX_CONFLICT_CYCLES) {
+            return blocked(attempt.fingerprint, code, attempt.operation)
+        }
+        return r.copy(conflicts = (r.conflicts + (attempt.fingerprint to count)).toList().takeLast(32).toMap())
+    }
+
+    private fun configurationFailure(base: MobileRecord, code: String?): Boolean? = when (code) {
+        "mobile_not_enabled" -> {
+            if (!reportedDisabled) host.report("Push mobile API not enabled")
+            reportedDisabled = true
+            commit(base.copy(configurationBlock = Wait(clock.now(), 60_000)))
+        }
+        "unsupported_region" -> {
+            if (!regionUnsupported) host.report("Push mobile region unsupported")
+            regionUnsupported = true
+            commit(base)
+        }
+        else -> null
     }
 
     private fun failure(attempt: Attempt, response: MobileResponse): Boolean {
@@ -763,25 +856,18 @@ internal class MobileSyncEngine(
             settle(Identify.Deferred(if (response.status == 429) "rate_limited" else "retry"))
             return backoff(if (response.ambiguous) r else definitive, pool(op), response)
         }
+        configurationFailure(definitive, code)?.let { return it }
         return when {
             code == "installation_invalid" || code == "device_occupied" ->
                 if (op == Operation.REGISTER) commit(r.withAttempt(attempt.copy(conflict = "collision")))
                 else invalidate()
-            code == "mobile_not_enabled" -> commit(definitive.copy(configurationBlock = Wait(clock.now(), 60_000)))
-            code == "unsupported_region" -> {
-                attempts = RetryPolicy.MAX_ORDINARY_ATTEMPTS
-                block(attempt.fingerprint, code, op)
-            }
             response.status == 400 && (op == Operation.REGISTER || op == Operation.TOKEN) && !attempt.omittedMetadata ->
                 commit(r.withAttempt(attempt.copy(uncertain = false, conflict = "omit_metadata")))
             code in setOf("stale_link", "stale_token", "idempotency_conflict", "token_occupied") -> {
-                val count = (r.conflicts[attempt.fingerprint] ?: 0) + 1
-                if (count >= if (code == "idempotency_conflict") 2 else 3) {
-                    return block(attempt.fingerprint, requireNotNull(code), op)
-                }
-                val next = r.copy(conflicts = (r.conflicts + (attempt.fingerprint to count)).toList().takeLast(32).toMap())
+                val next = countConflict(attempt, requireNotNull(code))
+                if (op !in next.attempts) return commit(next)
                 if (code == "token_occupied") {
-                    if (count == 1) fetch()
+                    if (next.conflicts[attempt.fingerprint] == 1) fetch()
                     backoff(next.copy(attempts = r.attempts - op), pool(op), response)
                 } else commit(next.withAttempt(attempt.copy(conflict = code)))
             }
@@ -803,7 +889,7 @@ internal class MobileSyncEngine(
             enabled = enabled, collectionEnabled = collection,
             unavailable = when {
                 view.leaving -> Reason.DELETION_PENDING
-                !view.durable || storageError || corrupt -> Reason.CREDENTIAL_STORAGE
+                !view.durable || storageError || corrupt || handoffPending -> Reason.CREDENTIAL_STORAGE
                 else -> null
             },
             credentialReady = ready.isCompleted, credentialInaccessible = needsResolution,
@@ -825,7 +911,7 @@ internal class MobileSyncEngine(
         // The coordinator owns this coroutine after handoff. Do not queue another async
         // child between binding the version and dispatch, or apply the lifecycle collection
         // gate to unsubscribe/prepare. Profile requests need no installation credential.
-        if (!state.durable || corrupt) return@withLock null
+        if (!state.durable || corrupt || handoffPending) return@withLock null
         if (!synchronizedState && !commit(state.merge())) return@withLock null
         if (!enabled || !beforeSend()) return@withLock null
         val response = try {
@@ -861,7 +947,10 @@ internal class MobileSyncEngine(
 
     suspend fun confirmFence(fence: String): Boolean = scope.async {
         slot.withLock {
-            if (state.inboxFence != fence || !collection || !enabled || consentSnapshot().standardLimited) false
+            if (handoffPending || regionUnsupported || (r.configurationBlock?.remaining(clock.now()) ?: 0L) > 0 ||
+                state.inboxFence != fence || !collection || !enabled ||
+                consentSnapshot().standardLimited
+            ) false
             else probe(null) && state.inboxFence == fence
         }
     }.await()

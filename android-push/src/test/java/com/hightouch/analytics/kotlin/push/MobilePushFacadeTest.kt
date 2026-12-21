@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Looper
 import android.os.Process
 import android.os.UserManager
+import android.util.Log
 import androidx.test.core.app.ApplicationProvider
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.emptyJsonObject
@@ -41,6 +42,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [25])
@@ -126,13 +128,37 @@ class MobilePushFacadeTest {
     @Test
     fun `secondary process is inert for push`() {
         process("${context.packageName}:service")
+        ShadowLog.clear()
         checkOff(config, Reason.UNSUPPORTED_PLATFORM)
+        HightouchPush.initialize(analytics, config)
+        HightouchPush.logout()
+        assertEquals(1, identityWarnings())
+    }
+
+    private fun identityWarnings() = ShadowLog.getLogsForTag("HightouchPush")
+        .count { it.type == Log.WARN && "main process" in it.msg }
+
+    @Test
+    fun `secondary process warns on whichever identity call comes first`() {
+        process("${context.packageName}:service")
+        val calls = listOf<() -> Unit>({ HightouchPush.identify("user") }, HightouchPush::logout, HightouchPush::wipeData)
+        for (call in calls) {
+            HightouchPush.resetForTesting()
+            ShadowLog.clear()
+            HightouchPush.initialize(analytics, config)
+            HightouchPush.register("ignored")
+            assertEquals(0, identityWarnings())
+            call()
+            assertEquals(1, identityWarnings())
+        }
     }
 
     @Test
     fun `locked user is inert for push`() {
         shadowOf(context.getSystemService(Context.USER_SERVICE) as UserManager).setUserUnlocked(false)
+        ShadowLog.clear()
         checkOff(config, Reason.CREDENTIAL_STORAGE)
+        assertEquals(0, identityWarnings())
     }
 
     @Test
@@ -145,6 +171,7 @@ class MobilePushFacadeTest {
         PushPreferences(context).token = "cached"
         HightouchFirebaseMessagingService.handleTokenRefresh("pre-init")
         HightouchPush.initialize(analytics, config)
+        assertNull(HightouchPush.fcmToken)
         checkUnavailable(reason)
         HightouchPush.register("host")
         HightouchFirebaseMessagingService.handleTokenRefresh("provider")
@@ -205,6 +232,27 @@ class MobilePushFacadeTest {
         assertTrue(awaitMain { results.size == 10 })
         assertEquals(2, results.count { it == unavailable })
         assertEquals(8, results.count { it == subscription })
+    }
+
+    @Test
+    @Config(sdk = [22])
+    fun `consent checks SDK and platform availability before malformed arguments`() = runBlocking {
+        HightouchPush.initialize(analytics, config)
+        val unsupported = Subscription.Unavailable(Reason.UNSUPPORTED_PLATFORM)
+        assertEquals(unsupported, HightouchPush.getSubscription("", "bad"))
+        assertEquals(unsupported, HightouchPush.getGuestSubscription("bad"))
+        assertEquals(unsupported, HightouchPush.prepareSubscriptionUpdate("user", TOPIC, "bad"))
+        every { analytics.enabled } returns false
+        assertEquals(Subscription.Unavailable(Reason.SDK_DISABLED), HightouchPush.getSubscription("", "bad"))
+    }
+
+    @Test
+    fun `internal token fetch and activity test helpers are hidden from Java`() {
+        val methods = HightouchPush::class.java.declaredMethods
+        for (prefix in listOf("registerFetchedTokenIfDue", "getHasActivityResumeCheck")) {
+            val helpers = methods.filter { it.name.startsWith(prefix) }
+            assertTrue(helpers.isNotEmpty() && helpers.all { it.isSynthetic })
+        }
     }
 
     @Test

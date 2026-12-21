@@ -75,11 +75,12 @@ internal class ConsentCoordinator(
             val context = currentCoroutineContext()
             context.ensureActive()
             caller = context[Job]
+            // Only SDK and engine unavailability take precedence over malformed arguments.
             submitted.engineRefusal()?.let { return it }
-            if (submitted.ready(guest)) submitted.refusal(guest, status, prepare)?.let { return it }
             if (profile != null && !MobileValidation.pkid(profile)) return Result.Unavailable(Reason.INVALID_USER_ID)
             if (!MobileValidation.topicId(topic)) return Result.Rejected("invalid_request")
             if (jwt != null && !MobileValidation.jwt(jwt)) return Result.AuthenticationFailed(JwtError.INVALID)
+            if (submitted.ready(guest)) submitted.refusal(guest, status, prepare)?.let { return it }
 
             // At handoff ownership moves from the awaiting caller to the engine. Cancellation
             // before that point releases a pending topic lock and cannot race into a send.

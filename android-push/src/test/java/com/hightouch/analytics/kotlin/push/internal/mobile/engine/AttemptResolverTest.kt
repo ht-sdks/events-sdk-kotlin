@@ -16,7 +16,9 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.api.text
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.Ack
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.Attempt
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.Barrier
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.IntentKey
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.Kind
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileRecord
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.Phase
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.Session
@@ -104,6 +106,27 @@ class AttemptResolverTest {
         assertEquals(Phase.CONFIRMED, result.phase)
         assertEquals(registered.ack?.copy(at = after(1)), result.ack)
         assertTrue(result.attempts.isEmpty())
+    }
+
+    @Test
+    fun addressReceiptSurvivesSessionChangeButNotWipe() {
+        val rotation = registered.copy(observed = token.copy(token = "token:5678"))
+        for ((base, op) in listOf(initial to REGISTER, rotation to TOKEN)) {
+            val attempt = AttemptResolver.build(base, op, metadata, now, omitMetadata = true)
+            val changed = base.copy(session = user)
+            val data = guest.copy(tokenVersion = attempt.resulting, stateSeq = 2).data(attempt.key)
+            val confirmed = changed.resolve(attempt, data)
+            assertEquals(base.observed?.hash, confirmed.ack?.hash)
+            assertEquals(attempt.resulting, confirmed.ack?.tokenVersion)
+            assertEquals(attempt.metadataHash, confirmed.suppressedMetadataHash)
+            assertTrue(confirmed.attempts.isEmpty())
+            assertNull(confirmed.linkedSession)
+
+            val wiping = changed.copy(barrier = Barrier(2, Kind.HOST)).resolve(attempt, data)
+            assertNull(wiping.ack)
+            assertNull(wiping.suppressedMetadataHash)
+            assertTrue(changed.resolve(attempt, guest.data()).attempts.isEmpty())
+        }
     }
 
     @Test

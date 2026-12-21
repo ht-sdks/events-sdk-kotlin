@@ -42,13 +42,14 @@ internal class MobileBinding private constructor(
     private val environment = MobileEnvironment.from(config)
     private val platform = MobilePlatform(context)
     private val clock = AndroidMobileClock(context)
-    private val client = MobileApiClient()
+    private val client = MobileApiClient(clock = clock)
     private val main = Handler(Looper.getMainLooper())
     private val reports = mutableSetOf<String>()
-    private var files: AndroidDurableFiles? = null
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    @Volatile private var files: AndroidDurableFiles? = null
     private var unreadable: EnvironmentResolution.Unreadable? = null
+    private var removal: Job? = null
     private var canMarkStale = false
-    private var handoff: String? = null
     private var recovery = false
     @Volatile private var lastDecommission: LastDecommission? = null
     @Volatile private var accepted: Boolean? = null
@@ -65,12 +66,9 @@ internal class MobileBinding private constructor(
             it.intent.environment != environment || !platform.unlocked()
         ) null else it.record.deviceId.takeIf(String::isNotEmpty)
     }
-    val linkState get() = engine?.state?.linkState ?: HightouchPushLinkState.Unavailable(
-        unavailable ?: Reason.MOBILE_API_NOT_CONFIGURED,
-    )
-    val dataDeletionStatus get() = engine?.state?.deletion ?: HightouchPushDataDeletionStatus.Unavailable(
-        unavailable ?: Reason.MOBILE_API_NOT_CONFIGURED,
-    )
+    private val missingReason get() = unavailable ?: if (mobile) Reason.DELETION_PENDING else Reason.MOBILE_API_NOT_CONFIGURED
+    val linkState get() = engine?.state?.linkState ?: HightouchPushLinkState.Unavailable(missingReason)
+    val dataDeletionStatus get() = engine?.state?.deletion ?: HightouchPushDataDeletionStatus.Unavailable(missingReason)
 
     private fun post(action: () -> Unit) {
         main.post {
@@ -90,6 +88,18 @@ internal class MobileBinding private constructor(
     }
 
     private fun resolve(previous: MobileBinding? = null) {
+        canMarkStale = false
+        recovery = false
+        unreadable = null
+        if (!active) return
+        try {
+            resolveStorage(previous)
+        } catch (_: Exception) {
+            disable(Reason.CREDENTIAL_STORAGE)
+        }
+    }
+
+    private fun resolveStorage(previous: MobileBinding?) {
         if (mobile && environment == null) return disable(Reason.INVALID_CONFIGURATION)
         if (Build.VERSION.SDK_INT < 23 || !platform.isMainProcess()) {
             if (mobile) disable(Reason.UNSUPPORTED_PLATFORM)
@@ -102,18 +112,25 @@ internal class MobileBinding private constructor(
             // parent listing proves absence even when stat on a missing path is unavailable.
             // A failed listing, unlike File.exists() == false, must fail closed.
             when (store.list("")) {
-                ReadResult.Missing -> return
+                ReadResult.Missing -> return resumeWithoutEngine()
                 ReadResult.Inaccessible -> {
                     val parent = requireNotNull(root.parentFile)
                     if (parent.parentFile?.list()?.contains(parent.name) == false ||
                         parent.list()?.contains(root.name) == false
-                    ) return
+                    ) return resumeWithoutEngine()
                     return disable(Reason.CREDENTIAL_STORAGE)
                 }
                 else -> Unit
             }
         }
-        if (!EngineLock.acquire(root)) return disable(Reason.UNSUPPORTED_PLATFORM)
+        when (EngineLock.tryAcquire(root)) {
+            EngineLock.Result.CONTENDED -> return disable(Reason.UNSUPPORTED_PLATFORM)
+            EngineLock.Result.IO_ERROR -> return disable(Reason.CREDENTIAL_STORAGE)
+            EngineLock.Result.ACQUIRED -> Unit
+        }
+        // Even a bootstrapped install must load preferences during the guarded startup read,
+        // never lazily on the first getter or register() on the main thread.
+        if (mobile) cachedToken()
         files = store
         val result = EnvironmentResolver(store).resolve(environment, analytics.dataCollectionEnabled) {
             BootstrapEvidence(legacyId(), cachedToken(), analytics.userId(), config.appId,
@@ -121,22 +138,18 @@ internal class MobileBinding private constructor(
         }
         lastDecommission = (MobileIndexStore(store).read() as? ReadResult.Ok)?.value?.lastDecommission
         when (result) {
-            EnvironmentResolution.Legacy -> {
-                holdLegacy = false
-                unavailable = null
-            }
+            EnvironmentResolution.Legacy -> resumeWithoutEngine()
             is EnvironmentResolution.Unavailable -> {
                 canMarkStale = !result.futureVersion
                 disable(if (result.invalidConfiguration) Reason.INVALID_CONFIGURATION else Reason.CREDENTIAL_STORAGE)
             }
             is EnvironmentResolution.Unreadable -> {
                 unreadable = result
+                recovery = result.key == environment?.key
                 disable(Reason.DELETION_PENDING)
             }
             is EnvironmentResolution.Ready -> {
-                unavailable = null
                 holdLegacy = result.intent.decommission
-                handoff = result.handoff
                 recovery = result.recovery
                 if (result.collectionOff && analytics.dataCollectionEnabled) analytics.dataCollectionEnabled = false
                 val key = result.intent.environment.key
@@ -146,6 +159,7 @@ internal class MobileBinding private constructor(
                 if (same != null) {
                     same.host = host(key)
                     engine = same
+                    unavailable = null
                     return
                 }
                 val record = (result.record as? ReadResult.Ok)?.value ?: MobileRecord(result.intent.environment)
@@ -155,9 +169,16 @@ internal class MobileBinding private constructor(
                     host(key), store, KeystoreInstallationStore(store, key, platform::unlocked), client,
                     clock, dispatcher, launchId, epochs.incrementAndGet(),
                     MobileState(result.intent, initial, result.durable), result.record == ReadResult.Corrupt,
+                    handoffPending = result.handoff != null,
                 )
+                unavailable = null
             }
         }
+    }
+
+    private fun resumeWithoutEngine() {
+        holdLegacy = false
+        unavailable = null
     }
 
     private fun host(key: String) = MobileHost(
@@ -208,37 +229,67 @@ internal class MobileBinding private constructor(
     @RequiresApi(23)
     private fun remove(key: String, outcome: String, wipe: Boolean): Boolean {
         val store = files ?: return false
-        val removed = MobileIndexStore(store).removeEnvironment(
+        return MobileIndexStore(store).removeEnvironment(
             key, outcome, clock.now(), wipe,
             active = { active && platform.unlocked() },
             clearMessages = { HightouchMessages.clearLocalState(context) },
             deleteCredential = { KeystoreInstallationStore(store, key, platform::unlocked).delete() },
-            pendingWipe = { engine?.state?.wipe == true },
+            pendingWipe = { engine?.state?.wipe == true || unreadable?.hostWipeRequested == true },
+            finishRemoval = { deleteFiles ->
+                synchronized(transition) {
+                    if (!deleteFiles()) return@synchronized false
+                    replaceRemoved(outcome)
+                    true
+                }
+            },
         )
-        if (!removed) return false
+    }
+
+    private fun replaceRemoved(outcome: String) {
         if (outcome !in setOf("confirmed", "no_server_record")) report("Push decommission failed")
-        if (recovery) post { config.authHandler?.onInstallationReset(HightouchPushInstallationResetReason.CREDENTIAL_LOST) }
-        unreadable = null
+        if (recovery || outcome == "credential_lost") post {
+            if (active) config.authHandler?.onInstallationReset(HightouchPushInstallationResetReason.CREDENTIAL_LOST)
+        }
+        unavailable = Reason.DELETION_PENDING
         engine?.close()
         engine = null
-        if (active) {
-            resolve()
-            post {
+        resolve()
+        post {
+            if (active) {
+                start(null)
+                if (!mobile && !holdLegacy) resumeLegacy()
+            }
+        }
+    }
+
+    private fun retryRemoval() {
+        val broken = unreadable ?: return
+        if (Build.VERSION.SDK_INT < 23 || removal?.isActive == true) return
+        removal = scope.launch {
+            remove(broken.key, "state_unreadable", broken.hostWipeRequested)
+        }
+    }
+
+    private fun safetyState(): SafetyState = synchronized(transition) {
+        val current = engine
+        val pending = !active || unavailable == Reason.CREDENTIAL_STORAGE || unreadable != null || current?.pending == true
+        val wait = if (unavailable == Reason.CREDENTIAL_STORAGE) Long.MAX_VALUE else current?.waitMillis ?: 0L
+        SafetyState(analytics.enabled, pending, wait) {
+            synchronized(transition) {
                 if (active) {
-                    start(null)
-                    if (!mobile && !holdLegacy) resumeLegacy()
+                    recover(safetyOnly = true)
+                    engine?.safetyWake()
                 }
             }
         }
-        return true
     }
 
-    fun start(preInitToken: String?) {
-        if (!active) return
-        val current = engine
-        MobileSafetyWorker.state = {
-            val value = engine
-            SafetyState(analytics.enabled, value?.pending == true, value?.waitMillis ?: 0L) { value?.safetyWake() }
+    fun start(preInitToken: String?, safetyOnly: Boolean = false) {
+        val current = synchronized(transition) {
+            if (!active) return
+            MobileSafetyWorker.state = ::safetyState
+            retryRemoval()
+            engine
         }
         val messages = config.messages
         when {
@@ -251,22 +302,9 @@ internal class MobileBinding private constructor(
                 active && engine?.confirmFence(it) == true
             }
         }
-        val broken = unreadable
-        if (broken != null && Build.VERSION.SDK_INT >= 23) {
-            CoroutineScope(dispatcher).launch { remove(broken.key, "state_unreadable", broken.hostWipeRequested) }
-        }
-        if (current == null) return
-        if (current.state.inboxFence != null) fenceAt = current.state.inboxFence!! to clock.now()
-        if (handoff != null) {
-            CoroutineScope(dispatcher).launch {
-                val store = files ?: return@launch
-                if (!active || !MobileRecordStore(store, current.state.intent.environment.key).write(current.state.record) ||
-                    !MobileIndexStore(store).completeHandoff()
-                ) return@launch
-                handoff = null
-                current.start()
-            }
-        } else current.start(preInitToken?.takeIf { mobile && !holdLegacy })
+        if (current == null || !active || engine !== current) return
+        current.state.inboxFence?.let { fenceAt = it to clock.now() }
+        if (!safetyOnly) current.start(preInitToken?.takeIf { mobile && !holdLegacy })
     }
 
     private fun inboxScope(): MobileInboxScope {
@@ -275,8 +313,12 @@ internal class MobileBinding private constructor(
         return MobileInboxScope(view.session?.userId, view.record.observed?.token, view.inboxFence, age)
     }
 
-    private fun recover(wipe: Boolean? = null) {
-        if (!active || unavailable != Reason.CREDENTIAL_STORAGE || !platform.unlocked()) return
+    private fun recover(wipe: Boolean? = null, safetyOnly: Boolean = false) {
+        if (!active || !platform.unlocked()) return
+        if (unavailable != Reason.CREDENTIAL_STORAGE) {
+            retryRemoval()
+            return
+        }
         disk {
             resolve()
             if (engine == null && canMarkStale && wipe != null) {
@@ -285,20 +327,34 @@ internal class MobileBinding private constructor(
                 for (key in keys.filter(environmentKeyPattern::matches)) IntentStore(store, key).markStale(wipe)
             }
         }
-        if (!off) post { start(null) }
+        if (!off || unreadable != null) post { start(null, safetyOnly) }
     }
 
-    fun foreground() { recover(); engine?.foreground() }
-    fun wake() { recover(); engine?.wake() }
-    fun provider(token: String, explicit: Boolean) {
-        recover()
-        if (active && !holdLegacy && platform.unlocked()) engine?.provider(token, explicit)
+    private inline fun <T> withEngine(wipe: Boolean? = null, action: (MobileSyncEngine?) -> T): T =
+        synchronized(transition) {
+            recover(wipe)
+            action(engine.takeIf { active })
+        }
+
+    fun foreground() { withEngine { it?.foreground() } }
+    fun wake() { withEngine { it?.wake() } }
+    fun provider(token: String, explicit: Boolean) = withEngine {
+        if (!holdLegacy && platform.unlocked()) it?.provider(token, explicit)
     }
-    fun logout() = disk { recover(false); engine?.logout() }
-    fun wipe() = disk { recover(true); engine?.wipe() }
+    fun logout() = disk { withEngine(false) { it?.logout() } }
+    fun wipe() = disk {
+        withEngine(true) { current ->
+            val broken = unreadable
+            if (broken != null && !broken.hostWipeRequested) {
+                unreadable = EnvironmentResolution.Unreadable(broken.key, true)
+                files?.let { MobileIndexStore(it).recordDecommission(broken.key, "state_unreadable", clock.now(), true) }
+            }
+            current?.wipe()
+        }
+    }
     fun withLegacyWipeEvidence(emit: (String) -> Unit): Job? {
         if (Build.VERSION.SDK_INT >= 23 || environment == null) return null
-        return CoroutineScope(dispatcher).launch {
+        return scope.launch {
             if (!active || !analytics.enabled || !platform.isMainProcess()) return@launch
             try {
                 // Restored preferences alone cannot prove that this device owns a legacy row.
@@ -309,23 +365,22 @@ internal class MobileBinding private constructor(
             }
         }
     }
-    fun collection(enabled: Boolean) = disk { recover(); engine?.collection(enabled) }
-    fun setJwt(userId: String, jwt: String) { recover(); engine?.setJwt(userId, jwt) }
+    fun collection(enabled: Boolean) = disk { withEngine { it?.collection(enabled) } }
+    fun setJwt(userId: String, jwt: String) { withEngine { it?.setJwt(userId, jwt) } }
     fun identify(userId: String, jwt: String?): Deferred<HightouchPushIdentifyResult> = disk {
-        recover(false)
-        engine?.identify(userId, jwt) ?: CompletableDeferred(
-            HightouchPushIdentifyResult.Unavailable(unavailable ?: Reason.MOBILE_API_NOT_CONFIGURED),
-        )
+        withEngine(false) {
+            it?.identify(userId, jwt) ?: CompletableDeferred(HightouchPushIdentifyResult.Unavailable(missingReason))
+        }
     }
 
     suspend fun consent(
         pkid: String?, topicId: String, prepare: Boolean, status: HightouchPushSubscriptionStatus?,
         version: HightouchPushConsentVersion?, jwt: String?,
     ): HightouchPushSubscriptionResult {
-        recover()
-        return engine?.consent(pkid, topicId, prepare, status, version, jwt)
+        val current = withEngine { it }
+        return current?.consent(pkid, topicId, prepare, status, version, jwt)
             ?: HightouchPushSubscriptionResult.Unavailable(
-                if (!analytics.enabled) Reason.SDK_DISABLED else unavailable ?: Reason.MOBILE_API_NOT_CONFIGURED,
+                if (!analytics.enabled) Reason.SDK_DISABLED else missingReason,
             )
     }
 
@@ -374,8 +429,9 @@ internal class MobileBinding private constructor(
         }
     }
 
-    fun close() {
+    fun close() = synchronized(transition) {
         active = false
+        scope.cancel()
         engine?.close()
         MobileSafetyWorker.state = null
         EngineLock.resetForTesting()
@@ -383,6 +439,9 @@ internal class MobileBinding private constructor(
     }
 
     companion object {
+        // Facade -> transition -> one store at a time. SQLite and Keystore cleanup
+        // precede the final switch and do not block a host intent on this monitor.
+        private val transition = Any()
         private val dispatcher by lazy {
             Executors.newSingleThreadExecutor { Thread(it, "hightouch-mobile-engine").apply { isDaemon = true } }
                 .asCoroutineDispatcher()
@@ -394,17 +453,16 @@ internal class MobileBinding private constructor(
             context: Context, analytics: Analytics, config: HightouchPushConfig, previous: MobileBinding?,
             legacyId: () -> String?, cachedToken: () -> String?, saveToken: (String) -> Unit, resumeLegacy: () -> Unit,
         ): MobileBinding = disk {
-            val binding = MobileBinding(
-                context, analytics, config, legacyId, cachedToken, saveToken, resumeLegacy, previous != null,
-            )
-            previous?.active = false
-            try {
+            synchronized(transition) {
+                val binding = MobileBinding(
+                    context, analytics, config, legacyId, cachedToken, saveToken, resumeLegacy, previous != null,
+                )
+                previous?.active = false
+                previous?.scope?.cancel()
                 binding.resolve(previous)
-            } catch (_: Exception) {
-                binding.disable(Reason.CREDENTIAL_STORAGE)
+                if (previous?.engine !== binding.engine) previous?.engine?.close()
+                binding
             }
-            if (previous?.engine !== binding.engine) previous?.engine?.close()
-            binding
         }
 
         private inline fun <T> disk(block: () -> T): T {

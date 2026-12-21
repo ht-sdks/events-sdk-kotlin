@@ -69,6 +69,29 @@ class JwtCacheTest {
     }
 
     @Test
+    fun passiveRetriesRefreshExpiringTokensWithoutRequestingAnInitialToken() = runTest {
+        val f = ConsentFixture(this).apply { session() }
+        assertNull(f.cache.link(f.state).initial(automatic = true, ask = false))
+        assertTrue(f.reasons.isEmpty())
+        val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
+        assertTrue(f.cache.setJwt("U", jwt))
+        f.answer = { it.onJwt("replacement.jwt.value") }
+        assertEquals("replacement.jwt.value", f.cache.link(f.state).initial(automatic = true, ask = false))
+        assertEquals(listOf(Reason.Expiring), f.reasons)
+    }
+
+    @Test
+    fun pendingBlockIsDeliveredOncePerHandlerAfterRebinding() = runTest {
+        val f = ConsentFixture(this).apply { session() }
+        val replacement = ConsentFixture(this).apply { session() }
+        repeat(2) { f.cache.notifyLink(f.state, Error.EXPIRED) }
+        f.handler = replacement
+        repeat(2) { f.cache.notifyLink(f.state, Error.EXPIRED) }
+        assertEquals(Error.EXPIRED, f.failures.single().error)
+        assertEquals(Error.EXPIRED, replacement.failures.single().error)
+    }
+
+    @Test
     fun coalescedBySubjectEpochAndGeneration_singleShot_newSetterWins() = runTest {
         val f = ConsentFixture(this).apply { session(); answer = {} }
         val link = async { f.cache.link(f.state).initial() }

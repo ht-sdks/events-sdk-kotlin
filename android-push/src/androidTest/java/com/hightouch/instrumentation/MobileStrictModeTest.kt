@@ -17,6 +17,10 @@ import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus.SUBSCRIBED
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobileIndexStore
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
 import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -27,6 +31,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -72,8 +77,21 @@ class MobileStrictModeTest {
                 withTimeout(45_000) {
                     withContext(Dispatchers.Main) {
                         HightouchPush.initialize(analytics, config)
-                        exerciseSurface(callbacks)
+                        if (Build.VERSION.SDK_INT >= 23) HightouchPush.register("first-launch")
                     }
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        val root = requireNotNull(MobilePlatform(context).root())
+                        val index = MobileIndexStore(AndroidDurableFiles(root)).read() as ReadResult.Ok
+                        assertTrue(index.value.bootstrapped)
+                        withContext(Dispatchers.Main) {
+                            // A fresh preferences wrapper, but no first-bootstrap evidence read.
+                            HightouchPush.initialize(analytics, config)
+                            assertEquals("first-launch", HightouchPush.fcmToken)
+                            HightouchPush.register("second-launch")
+                            assertEquals("second-launch", HightouchPush.fcmToken)
+                        }
+                    }
+                    withContext(Dispatchers.Main) { exerciseSurface(callbacks) }
                 }
             }
             assertTrue(callbacks.await(15, TimeUnit.SECONDS))

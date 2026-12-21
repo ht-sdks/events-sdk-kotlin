@@ -90,14 +90,18 @@ internal class AcceptanceFiles(val cuts: CrashPoints) : DurableFiles {
 
     override fun mkdir(path: String) = cuts.step("mkdir") { directory += path; true }
 
-    override fun replace(path: String, bytes: ByteArray) = cuts.step("replace ${path.substringAfterLast('/')}") {
-        threads += Thread.currentThread()
-        if (path in denied || path.substringBeforeLast('/', "") !in directory) return@step WriteResult.Failed
-        if (!path.endsWith(".bin")) assertRedacted(bytes.decodeToString())
-        contents[path] = bytes.copyOf()
-        if (path.endsWith("/record.json")) onRecord()
-        WriteResult.Written
-    }
+    override fun replace(path: String, bytes: ByteArray) = replace(path, bytes) {}
+
+    fun replace(path: String, bytes: ByteArray, onWritten: () -> Unit) =
+        cuts.step("replace ${path.substringAfterLast('/')}") {
+            threads += Thread.currentThread()
+            if (path in denied || path.substringBeforeLast('/', "") !in directory) return@step WriteResult.Failed
+            if (!path.endsWith(".bin")) assertRedacted(bytes.decodeToString())
+            contents[path] = bytes.copyOf()
+            if (path.endsWith("/record.json")) onRecord()
+            onWritten()
+            WriteResult.Written
+        }
 
     override fun rename(from: String, to: String) = cuts.step("rename ${to.substringAfterLast('/')}") {
         val bytes = contents.remove(from) ?: return@step false
@@ -150,11 +154,12 @@ internal class AcceptanceInstallations(
             files.secrets += Base64Url.encode(credential.secret)
             alias = credential
         }
-        if (files.replace(path, credential.generation.encodeToByteArray()) == WriteResult.Failed) {
+        // Account for a durable mint even if the process dies immediately after the rename.
+        val result = files.replace(path, credential.generation.encodeToByteArray()) { mints += credential }
+        if (result == WriteResult.Failed) {
             forgetKey()
             return false
         }
-        mints += credential
         return true
     }
 

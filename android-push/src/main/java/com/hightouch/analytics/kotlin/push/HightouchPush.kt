@@ -21,6 +21,7 @@ import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.OsNotificationPermission
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileBinding
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.android.Analytics as AndroidAnalytics
@@ -76,6 +77,7 @@ object HightouchPush {
     @Volatile private var snapshot: Snapshot? = null
     private var preInitToken: String? = null
     private var warnedLegacy = false
+    private var warnedSecondaryIdentity = false
     private var legacyStore: DeviceIdStore? = null
     @Volatile private var _lifecycleObserver: DefaultLifecycleObserver? = null
     @Volatile private var _activityResumeCallbacks: Application.ActivityLifecycleCallbacks? = null
@@ -100,7 +102,8 @@ object HightouchPush {
     @JvmStatic
     val fcmToken: String?
         get() = snapshot?.let {
-            if (it.binding.mobile && it.binding.off) null else it.prefs.token
+            // Mobile warms preferences during resolution. Never open them from this getter.
+            if (it.binding.mobile && (it.binding.off || !it.preferences.isInitialized())) null else it.prefs.token
         }
 
     /** Current Mobile registration and link state. */
@@ -301,6 +304,7 @@ object HightouchPush {
      * next fetch (foreground/cold start) re-syncs if anything was missed.
      */
     @VisibleForTesting
+    @JvmSynthetic
     internal fun registerFetchedTokenIfDue(
         token: String,
         tokenAtFetchStart: String?,
@@ -453,12 +457,21 @@ object HightouchPush {
         if (snapshot === next) HightouchMessages.identityDidChange()
     }
 
+    /** Called under the facade monitor. Only an unavailable binding can be in another process. */
+    private fun Snapshot.warnIfSecondaryProcess() {
+        if (!warnedSecondaryIdentity && binding.off && !MobilePlatform(context).isMainProcess()) {
+            warnedSecondaryIdentity = true
+            Log.w(TAG, "Call push identify, logout and wipeData in the main process.")
+        }
+    }
+
     /** Caller holds the monitor. Validate both inputs before changing either identity. */
     private fun Snapshot.identifyMobile(
         userId: String,
         traits: JsonObject,
         jwt: String?,
     ): Deferred<HightouchPushIdentifyResult> {
+        warnIfSecondaryProcess()
         if (!MobileValidation.userId(userId)) {
             return CompletableDeferred(HightouchPushIdentifyResult.Unavailable(HightouchPushUnavailableReason.INVALID_USER_ID))
         }
@@ -523,6 +536,7 @@ object HightouchPush {
     fun logout(): Unit = synchronized(this) {
         val current = snapshot ?: return
         if (!current.binding.mobile) return current.logoutLegacy()
+        current.warnIfSecondaryProcess()
         val reset = current.binding.userId != null || current.localUserId != null || current.analytics.userId() != null
         current.binding.logout()
         if (reset) current.clearLocalUser()
@@ -575,6 +589,7 @@ object HightouchPush {
     fun wipeData(): Unit = synchronized(this) {
         val current = requireSnapshot()
         val binding = current.binding
+        if (binding.mobile) current.warnIfSecondaryProcess()
         if (binding.mobile || binding.holdLegacy) binding.wipe()
         current.analytics.dataCollectionEnabled = false
         if (!binding.mobile) {
@@ -763,13 +778,6 @@ object HightouchPush {
         currentCoroutineContext().ensureActive()
         val binding = mobileBinding
         if (binding == null || !binding.mobile) return HightouchPushSubscriptionResult.Unavailable(notConfigured)
-        if (pkid != null && !MobileValidation.pkid(pkid)) {
-            return HightouchPushSubscriptionResult.Unavailable(HightouchPushUnavailableReason.INVALID_USER_ID)
-        }
-        if (!MobileValidation.topicId(topicId)) return HightouchPushSubscriptionResult.Rejected("invalid_request")
-        if (jwt != null && !MobileValidation.jwt(jwt)) {
-            return HightouchPushSubscriptionResult.AuthenticationFailed(HightouchPushJwtError.INVALID)
-        }
         return binding.consent(pkid, topicId, prepare, status, version, jwt)
     }
 
@@ -834,6 +842,7 @@ object HightouchPush {
         get() = _lifecycleObserver != null
 
     @VisibleForTesting
+    @get:JvmSynthetic
     internal val hasActivityResumeCheck: Boolean
         get() = _activityResumeCallbacks != null
 
@@ -844,6 +853,7 @@ object HightouchPush {
             snapshot = null
             preInitToken = null
             warnedLegacy = false
+            warnedSecondaryIdentity = false
             legacyStore = null
             current?.analytics?.let { a -> a.find(DeviceIdPlugin::class)?.let(a::remove) }
             _activityResumeCallbacks?.let { _activityResumeApplication?.unregisterActivityLifecycleCallbacks(it) }

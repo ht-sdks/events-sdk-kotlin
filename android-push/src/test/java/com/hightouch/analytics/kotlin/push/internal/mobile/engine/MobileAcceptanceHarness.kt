@@ -208,7 +208,9 @@ internal class MobileAcceptanceHarness(target: Int? = null) {
         drain()
         // The old process can't consume these responses. Its writes can still race a new
         // probe, replay or cancel. Tests with explicit holds also exercise the other ordering.
-        inFlight.forEach(server::complete)
+        // Explicitly held calls belong to the script (e.g. a POST arriving just before
+        // a wipe recheck). A process death must not move their commit earlier.
+        inFlight.filterNot { it.held }.forEach(server::complete)
         drain()
     }
 
@@ -361,7 +363,9 @@ internal class MobileAcceptanceHarness(target: Int? = null) {
                 disk.replaces == null && installations.read().let {
                     it is CredentialResult.Lost || it == CredentialResult.NotFound
                 }
-            check(collision || lostBeforeConfirmation)
+            val corruptRetirement = disk.retired && disk.deviceId.isEmpty() &&
+                files.read("${env.key}/record.corrupt") is ReadResult.Ok
+            check(collision || lostBeforeConfirmation || corruptRetirement)
         }
         val snapshot = disk.snapshot ?: return
         check(snapshot.stateSeq >= (highestSeq[disk.generation] ?: 0L))

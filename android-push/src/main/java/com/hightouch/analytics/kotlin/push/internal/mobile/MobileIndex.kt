@@ -65,18 +65,25 @@ internal class MobileIndexStore(private val files: DurableFiles) {
         clearMessages: () -> Boolean,
         deleteCredential: () -> Boolean,
         pendingWipe: () -> Boolean,
+        finishRemoval: (() -> Boolean) -> Boolean = { it() },
     ): Boolean {
         if (!active() || !recordDecommission(key, outcome, at, hostWipeRequested)) return false
         if (!clearMessages() || !active() || !deleteCredential()) return false
-        return synchronized(IntentStore.lock) {
-            if (!active()) return false
-            // A wipe may have arrived while waiting for SQLite or the Keystore.
-            if (!hostWipeRequested && pendingWipe() && !recordDecommission(key, outcome, at, true)) return false
-            for (name in listOf(
-                "record.json", "record.corrupt", "intent.stale.json", "intent.stale-wipe.json",
-                "intent.json", "record.json.tmp", "credential.bin.tmp", "intent.json.tmp", "record.corrupt.tmp",
-            )) if (!files.delete("$key/$name")) return false
-            files.delete(key)
+        // The binding serializes this last step with replacement, but must drop the
+        // store lock before resolving the next environment or posting callbacks.
+        return finishRemoval {
+            if (!active()) return@finishRemoval false
+            synchronized(IntentStore.lock) {
+                // A wipe may have arrived while waiting for SQLite or the Keystore.
+                if (!hostWipeRequested && pendingWipe() && !recordDecommission(key, outcome, at, true)) {
+                    return@synchronized false
+                }
+                for (name in listOf(
+                    "record.json", "record.corrupt", "intent.stale.json", "intent.stale-wipe.json",
+                    "intent.json", "record.json.tmp", "credential.bin.tmp", "intent.json.tmp", "record.corrupt.tmp",
+                )) if (!files.delete("$key/$name")) return@synchronized false
+                files.delete(key)
+            }
         }
     }
 

@@ -34,6 +34,28 @@ class ConsentCoordinatorTest {
         (consent.getGuestSubscription(topic) as Result.Loaded).subscription.version
 
     @Test
+    fun engineRefusalsPrecedeValidationButDynamicRefusalsDoNot() = runTest {
+        val f = ConsentFixture(this)
+        f.state = f.state.copy(enabled = false, unavailable = Reason.DELETION_PENDING)
+        assertEquals(Result.Unavailable(Reason.SDK_DISABLED), f.consent.getSubscription("", "bad"))
+        f.state = f.state.copy(enabled = true)
+        assertEquals(Result.Unavailable(Reason.DELETION_PENDING), f.consent.getSubscription("", "bad"))
+
+        f.state = f.state.copy(unavailable = null, collectionEnabled = false, standardLimited = true)
+        assertEquals(Result.Unavailable(Reason.INVALID_USER_ID), f.consent.getSubscription("", "bad"))
+        assertEquals(Result.Rejected("invalid_request"), f.consent.getGuestSubscription("bad"))
+        assertEquals(Result.Deferred("rate_limited"), f.consent.getGuestSubscription(f.topic))
+        f.state = f.state.copy(wipePending = true)
+        assertEquals(Result.AuthenticationFailed(Error.INVALID), f.update(null, "bad"))
+        assertEquals(Result.Unavailable(Reason.DELETION_PENDING), f.update(null))
+        f.state = f.state.copy(credentialReady = false)
+        f.onWait = { error("Invalid input must not wait for credential resolution") }
+        assertEquals(Result.Rejected("invalid_request"), f.consent.getGuestSubscription("bad"))
+        assertTrue(f.requests.isEmpty())
+        assertTrue(f.callbacks.isEmpty())
+    }
+
+    @Test
     fun invalidPkidTopicJwtAndMissingVersionAreLocal() = runTest {
         val f = ConsentFixture(this)
         val version = Version.fromExternal("v")

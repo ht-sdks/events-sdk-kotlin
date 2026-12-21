@@ -188,7 +188,8 @@ internal object AttemptResolver {
 
         return when (op) {
             Operation.REGISTER, Operation.TOKEN -> when {
-                !current -> done
+                // The receipt proves an installation address, independent of the current user.
+                r.wiping -> done
                 receipt && snapshot.tokenVersion == attempt.resulting -> {
                     val token = attempt.body?.jsonObjectOrNull()?.text("token") ?: return done
                     val metadataHash = attempt.metadataHash ?: return done
@@ -197,7 +198,7 @@ internal object AttemptResolver {
                         suppressedMetadataHash = metadataHash.takeIf { attempt.omittedMetadata },
                     )
                 }
-                op == Operation.TOKEN && !receipt && snapshot.tokenVersion == attempt.expected &&
+                current && op == Operation.TOKEN && !receipt && snapshot.tokenVersion == attempt.expected &&
                     r.observed?.hash == attempt.tokenHash -> replay()
                 else -> done
             }
