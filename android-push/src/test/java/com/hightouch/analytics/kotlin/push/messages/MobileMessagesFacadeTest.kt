@@ -162,6 +162,10 @@ class MobileMessagesFacadeTest {
         transport.enqueueIds("second")
         HightouchMessages.mobileFenceDidChange()
         assertTrue(awaitMain { HightouchMessages.message("second") != null })
+        // The row is visible before finish() clears the flight. Join it if still in progress;
+        // only a call made after its completion must observe the cooldown.
+        val joined = sync(force = false)
+        assertTrue(joined is HightouchSyncOutcome.Changed || joined == HightouchSyncOutcome.Unchanged)
         assertEquals(HightouchSyncOutcome.Unchanged, sync(force = false))
         assertEquals(2, transport.requestCount)
         assertEquals("rotated", transport.requests.last().headers["x-hightouch-device-token"])
