@@ -11,11 +11,12 @@ internal object KeystoreFailureInspector33 {
     fun inspect(error: Throwable): CredentialResult? {
         for (cause in generateSequence(error) { it.cause }) {
             if (cause !is KeyStoreException) continue
-            when (cause.numericErrorCode) {
-                KeyStoreException.ERROR_KEY_DOES_NOT_EXIST -> return CredentialResult.Lost(LostReason.KEY_ABSENT)
-                KeyStoreException.ERROR_KEY_CORRUPTED -> return CredentialResult.Lost(LostReason.KEY_INVALIDATED)
+            val code = cause.numericErrorCode
+            when {
+                code == KeyStoreException.ERROR_KEY_DOES_NOT_EXIST -> return CredentialResult.Lost(LostReason.KEY_ABSENT)
+                code == KeyStoreException.ERROR_KEY_CORRUPTED -> return CredentialResult.Lost(LostReason.KEY_INVALIDATED)
+                cause.isTransientFailure -> return CredentialResult.Inaccessible(InaccessibleReason.TRANSIENT)
             }
-            if (cause.isTransientFailure) return CredentialResult.Inaccessible(InaccessibleReason.TRANSIENT)
         }
         return null
     }
