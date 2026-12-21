@@ -73,7 +73,7 @@ class AttemptResolverTest {
         put("tokenVersion", tokenVersion)
         put("stateSeq", stateSeq)
         put("providerStatus", providerStatus)
-        put("guestPaused", guestPaused)
+        guestPaused?.let { put("guestPaused", it) }
         put("linkVerified", linkVerified)
         intentRequestId?.let { put("intentRequestId", it) }
         linkRequestId?.let { put("linkRequestId", it) }
@@ -95,17 +95,31 @@ class AttemptResolverTest {
     }
 
     @Test
-    fun registerPausesOnlyForDesiredSessionAndAcknowledgesFrozenInputs() {
+    fun registerStartsIntentOnlyForDesiredSessionAndAcknowledgesFrozenInputs() {
         val post = initial.build(REGISTER)
-        assertNull(MobileBodies.parse(REGISTER, post.body!!).flag("startPaused"))
-        val paused = initial.copy(session = user).build(REGISTER)
-        assertTrue(MobileBodies.parse(REGISTER, paused.body!!).flag("startPaused") == true)
-        assertNotEquals(post.fingerprint, paused.fingerprint)
+        assertNull(MobileBodies.parse(REGISTER, post.body!!).flag("startLinkIntent"))
+        val signedIn = initial.copy(session = user).build(REGISTER)
+        assertTrue(MobileBodies.parse(REGISTER, signedIn.body!!).flag("startLinkIntent") == true)
+        assertNotEquals(post.fingerprint, signedIn.fingerprint)
         val changed = initial.copy(observed = token.copy(token = "new-token"))
         val result = changed.resolve(post, guest.data(post.key))
         assertEquals(Phase.CONFIRMED, result.phase)
         assertEquals(registered.ack?.copy(at = after(1)), result.ack)
         assertTrue(result.attempts.isEmpty())
+    }
+
+    @Test
+    fun registrationIntentBelongsOnlyToTheRequestAndSessionThatCreatedIt() {
+        val signingIn = initial.copy(session = user)
+        val post = signingIn.build(REGISTER)
+        val snapshot = pending.copy(intentRequestId = post.key, guestPaused = null)
+        val receipt = snapshot.data(post.key)
+        val linked = signingIn.resolve(post, receipt)
+        assertEquals(user.id, linked.pendingSession)
+        assertEquals(post.key, MobileBodies.parse(LINK, linked.build(LINK).body!!).text("intentRequestId"))
+        assertNull(signingIn.copy(session = user.copy(id = key2)).resolve(post, receipt).pendingSession)
+        assertNull(initial.resolve(post, receipt).pendingSession)
+        assertNull(signingIn.resolve(post, snapshot.copy(intentRequestId = key2).data(post.key)).pendingSession)
     }
 
     @Test

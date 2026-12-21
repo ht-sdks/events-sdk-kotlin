@@ -101,7 +101,7 @@ internal class MobileApiClientTest {
 
     private fun request(operation: Operation, env: MobileEnvironment = environment): MobileRequest {
         val body = when (operation) {
-            Operation.REGISTER -> MobileBodies.register(device, token, metadata, startPaused = true)
+            Operation.REGISTER -> MobileBodies.register(device, token, metadata, startLinkIntent = true)
             Operation.TOKEN -> MobileBodies.token(device, token, version, metadata)
             Operation.STATE -> MobileBodies.state(device, key)
             Operation.LINK_INTENT -> MobileBodies.linkIntent(device, version)
@@ -126,7 +126,7 @@ internal class MobileApiClientTest {
         val session = """"deviceId":"$device","expectedLinkVersion":4294967297"""
         val golden = mapOf(
             Operation.REGISTER to ("POST /devices" to
-                """{"deviceId":"$device","token":"$token","platform":"android","metadata":{"os":"Android"},"startPaused":true}"""),
+                """{"deviceId":"$device","token":"$token","platform":"android","metadata":{"os":"Android"},"startLinkIntent":true}"""),
             Operation.TOKEN to ("PUT /devices/token" to
                 """{"deviceId":"$device","token":"$token","metadata":{"os":"Android"},"expectedTokenVersion":4294967297}"""),
             Operation.STATE to ("POST /devices/state" to """{"deviceId":"$device","requestId":"$key"}"""),

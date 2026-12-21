@@ -908,6 +908,23 @@ class AnalyticsTests {
         assertEquals(settings, analytics.settings())
     }
 
+    @OptIn(InternalHightouchApi::class)
+    @Test
+    fun `only re-enabling analytics wakes the current push binding`() {
+        var resumes = 0
+        analytics.setPushResumeListener { resumes++ }
+        analytics.enabled = true
+        analytics.enabled = false
+        assertEquals(0, resumes)
+        analytics.enabled = true
+        analytics.enabled = true
+        assertEquals(1, resumes)
+        analytics.setPushResumeListener(null)
+        analytics.enabled = false
+        analytics.enabled = true
+        assertEquals(1, resumes)
+    }
+
     @Test
     fun `version fetches current Analytics version`() {
         assertEquals(Constants.LIBRARY_VERSION, analytics.version())

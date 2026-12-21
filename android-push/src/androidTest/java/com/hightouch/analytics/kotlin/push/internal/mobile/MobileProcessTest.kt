@@ -72,6 +72,7 @@ class MobileProcessTest {
     fun secondInitializeKeepsLockAndSecondaryTokenIsInert() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
+        resetMobileTestStorage(context)
         val root = requireNotNull(MobilePlatform(context).root())
         val analytics = Analytics("main", context) { autoAddSegmentDestination = false }
         val connected = CountDownLatch(1)

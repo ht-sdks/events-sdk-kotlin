@@ -33,13 +33,13 @@ internal fun String.jsonObjectOrNull(): JsonObject? = try {
 
 /** All builders return frozen request text. Replays validate the saved text but never re-encode it. */
 internal object MobileBodies {
-    fun register(deviceId: String, token: String, metadata: JsonObject? = null, startPaused: Boolean = false) =
+    fun register(deviceId: String, token: String, metadata: JsonObject? = null, startLinkIntent: Boolean = false) =
         freeze(Operation.REGISTER) {
             put("deviceId", deviceId)
             put("token", token)
             put("platform", "android")
             if (metadata != null) put("metadata", metadata)
-            if (startPaused) put("startPaused", true)
+            if (startLinkIntent) put("startLinkIntent", true)
         }
 
     fun token(deviceId: String, token: String, expectedTokenVersion: Long, metadata: JsonObject? = null) =
@@ -139,8 +139,8 @@ internal object MobileBodies {
                 }
                 if (operation == Operation.REGISTER) {
                     require(text("platform") == "android")
-                    require("startPaused" !in this || flag("startPaused") != null)
-                    requireOnly("deviceId", "token", "platform", "metadata", "startPaused")
+                    require("startLinkIntent" !in this || flag("startLinkIntent") != null)
+                    requireOnly("deviceId", "token", "platform", "metadata", "startLinkIntent")
                 } else {
                     require(version("expectedTokenVersion") != null)
                     requireOnly("deviceId", "token", "expectedTokenVersion", "metadata")

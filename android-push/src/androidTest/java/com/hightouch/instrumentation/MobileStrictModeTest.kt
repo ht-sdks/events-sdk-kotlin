@@ -19,6 +19,7 @@ import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus.SUBSCRIBED
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileIndexStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
+import com.hightouch.analytics.kotlin.push.internal.mobile.resetMobileTestStorage
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
 import java.io.FileInputStream
@@ -47,6 +48,7 @@ class MobileStrictModeTest {
     @Test
     fun mainThreadSurfaceHasNoSdkViolations() {
         val context = instrumentation.targetContext
+        resetMobileTestStorage(context)
         val analytics = Analytics("strict", context) {
             autoAddSegmentDestination = false
             dataCollectionEnabledByDefault = false
@@ -100,8 +102,8 @@ class MobileStrictModeTest {
         } finally {
             instrumentation.runOnMainSync {
                 StrictMode.setThreadPolicy(old)
-                HightouchPush.resetForTesting()
             }
+            HightouchPush.resetForTesting()
             analytics.shutdown()
         }
         if (Build.VERSION.SDK_INT < 28) {

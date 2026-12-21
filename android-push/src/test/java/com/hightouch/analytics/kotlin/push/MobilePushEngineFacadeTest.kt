@@ -341,6 +341,33 @@ class MobilePushEngineFacadeTest {
     }
 
     @Test
+    fun `re-enabling analytics drains logout and wipe without foregrounding the app`() {
+        var resume: (() -> Unit)? = null
+        every { analytics.setPushResumeListener(any()) } answers { resume = firstArg() }
+        HightouchPush.initialize(analytics, config())
+        HightouchPush.register("token")
+        assertTrue(awaitMain { HightouchPush.linkState == HightouchPushLinkState.Guest })
+
+        for (op in listOf(Operation.UNLINK, Operation.WIPE)) {
+            HightouchPush.identify("A")
+            HightouchPush.setJwt("A", jwt("A"))
+            assertTrue(awaitMain { HightouchPush.linkState == HightouchPushLinkState.Linked("A", true) })
+            every { analytics.enabled } returns false
+            if (op == Operation.WIPE) HightouchPush.wipeData() else HightouchPush.logout()
+            assertTrue(server.calls(op).isEmpty())
+            every { analytics.enabled } returns true
+            checkNotNull(resume).invoke()
+            assertTrue(awaitMain {
+                if (op == Operation.WIPE) HightouchPush.dataDeletionStatus == Deletion.Confirmed
+                else HightouchPush.linkState == HightouchPushLinkState.Guest
+            })
+            assertEquals(1, server.calls(op).size)
+        }
+        HightouchPush.resetForTesting()
+        assertNull(resume)
+    }
+
+    @Test
     fun `worker keeps unknown boot state pending and resolves the durable wipe after unlock`() {
         HightouchPush.initialize(analytics, config())
         HightouchPush.register("token")

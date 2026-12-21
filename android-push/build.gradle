@@ -36,6 +36,8 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
+            // Match the canonical storage root used on Android, including on macOS with a symlinked temp directory.
+            all { systemProperty 'java.io.tmpdir', new File(System.getProperty('java.io.tmpdir')).canonicalPath }
         }
     }
 }

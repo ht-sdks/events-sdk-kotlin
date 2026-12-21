@@ -30,7 +30,7 @@ class KeystoreInstallationStoreTest {
     private val alias = "hightouch.push.mobile.$key"
     private val path = "$key/credential.bin"
     private val credential = InstallationCredential.mint(UUID.randomUUID().toString(), "generation", 42)
-    private val root = File(InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir, "test-$key")
+    private val root = File(InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir.canonicalFile, "test-$key")
     private val files = AndroidDurableFiles(root)
     private val store = KeystoreInstallationStore(files, key) { true }
     private val other = KeystoreInstallationStore(files, otherKey) { true }

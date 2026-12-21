@@ -50,10 +50,10 @@ switching users keep the installation.
 | 0.1.0 or earlier without that file, restored data, missing user or no evidence | Start as a guest. Call `HightouchPush.identify` even if Analytics remembers a user. |
 
 The SDK waits for a provider token for the new registration. A cached token alone
-doesn't prove ownership. If sign-in is already requested, registration asks to
-pause guest marketing until linking; `startPaused` isn't an app setting. Otherwise
-guest eligibility follows topic policy. Heartbeats use the last acknowledged
-update, not the time an analytics event was queued.
+doesn't prove ownership. If sign-in is already requested, the SDK sends
+`startLinkIntent` during registration and uses that request ID to finish linking.
+Otherwise guest eligibility follows topic policy. Heartbeats use the last
+acknowledged update.
 
 ### Legacy cleanup
 

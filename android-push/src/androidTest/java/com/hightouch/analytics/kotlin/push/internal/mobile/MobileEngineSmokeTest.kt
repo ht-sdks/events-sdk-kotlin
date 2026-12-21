@@ -126,7 +126,7 @@ class MobileEngineSmokeTest {
                 """{"requestId":"outer","outcome":"applied","data":{
                     "deviceId":"$device","linkState":"guest","providerStatus":"active",
                     "linkVersion":0,"tokenVersion":1,"stateSeq":1,"linkVerified":false,
-                    "guestPaused":false,"requestId":"$key","outcome":"applied"}}""",
+                    "requestId":"$key","outcome":"applied"}}""",
             )
         }
     }
