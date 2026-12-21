@@ -55,6 +55,31 @@ internal class MobileIndexStore(private val files: DurableFiles) {
         replace(MobileIndex(bootstrapped = true, lastDecommission = last))
     }
 
+    /** Resume at any step. The index must outlive both the record and the last intent. */
+    fun removeEnvironment(
+        key: String,
+        outcome: String,
+        at: Stamp,
+        hostWipeRequested: Boolean,
+        active: () -> Boolean,
+        clearMessages: () -> Boolean,
+        deleteCredential: () -> Boolean,
+        pendingWipe: () -> Boolean,
+    ): Boolean {
+        if (!active() || !recordDecommission(key, outcome, at, hostWipeRequested)) return false
+        if (!clearMessages() || !active() || !deleteCredential()) return false
+        return synchronized(IntentStore.lock) {
+            if (!active()) return false
+            // A wipe may have arrived while waiting for SQLite or the Keystore.
+            if (!hostWipeRequested && pendingWipe() && !recordDecommission(key, outcome, at, true)) return false
+            for (name in listOf(
+                "record.json", "record.corrupt", "intent.stale.json", "intent.stale-wipe.json",
+                "intent.json", "record.json.tmp", "credential.bin.tmp", "intent.json.tmp", "record.corrupt.tmp",
+            )) if (!files.delete("$key/$name")) return false
+            files.delete(key)
+        }
+    }
+
     /** Called only after the new record durably carries the outcome, never just on intent creation. */
     fun completeHandoff(): Boolean = synchronized(IntentStore.lock) {
         val index = (read() as? ReadResult.Ok)?.value ?: return false

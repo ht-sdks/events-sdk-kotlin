@@ -157,7 +157,10 @@ internal class EnvironmentResolver(private val files: DurableFiles) {
             "credential.bin" !in directory.entries && last?.environmentKey == directory.key
         val recordView = if (removing) {
             ReadResult.Ok(
-                MobileRecord(intent.environment, removing = true, decommission = true, deletion = last.outcome)
+                MobileRecord(
+                    intent.environment, removing = true, decommission = true, deletion = last.outcome,
+                    wipeResolvedRevision = if (last.hostWipeRequested) 0 else intent.wipeRevision,
+                )
             )
         } else directory.record
         return EnvironmentResolution.Ready(

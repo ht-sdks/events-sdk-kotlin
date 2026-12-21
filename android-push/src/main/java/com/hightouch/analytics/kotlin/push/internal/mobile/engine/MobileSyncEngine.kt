@@ -290,7 +290,7 @@ internal class MobileSyncEngine(
         if (!state.durable) mutate(stale = false) { it.intent }
         if (!state.durable) return
         if (r.removing) {
-            host.remove(r.deletion ?: "state_unreadable", state.wipe || r.wipeResolvedRevision != 0L)
+            host.remove(r.deletion ?: "state_unreadable", state.wipe)
             return
         }
         if (needsResolution && !resolveCredential()) {
@@ -335,7 +335,7 @@ internal class MobileSyncEngine(
             if (before.barrier != next.barrier && next.barrier != null && enabled) host.enqueue(true)
             if (!synchronizedState) return
             if (r.removing) {
-                host.remove(r.deletion ?: "state_unreadable", state.wipe || r.wipeResolvedRevision != 0L)
+                host.remove(r.deletion ?: "state_unreadable", state.wipe)
                 return
             }
             if (!enabled) return settle(Identify.Deferred("collection_disabled"))
@@ -493,7 +493,9 @@ internal class MobileSyncEngine(
             deletion = outcome.takeIf { revoked },
             barrier = null, sessionFloor = floor, session = view.intent.effectiveSession(floor),
             logoutResolvedRevision = maxOf(old.logoutResolvedRevision, view.intent.logoutRevision),
-            wipeResolvedRevision = if (revoked) view.intent.wipeRevision else old.wipeResolvedRevision,
+            // During removal the index owns the eventual host-wipe receipt. Preserve the
+            // unresolved intent across a crash before that index entry has been written.
+            wipeResolvedRevision = if (revoked && !view.leaving) view.intent.wipeRevision else old.wipeResolvedRevision,
             removing = view.leaving,
         )
         if (!commit(tombstone)) return false

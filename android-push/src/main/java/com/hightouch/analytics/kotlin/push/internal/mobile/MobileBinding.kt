@@ -208,18 +208,14 @@ internal class MobileBinding private constructor(
     @RequiresApi(23)
     private fun remove(key: String, outcome: String, wipe: Boolean): Boolean {
         val store = files ?: return false
-        if (!active || !platform.unlocked() || !MobileIndexStore(store).recordDecommission(
-                key, outcome, clock.now(), wipe,
-            )) return false
-        if (!HightouchMessages.clearLocalState(context)) return false
-        if (!KeystoreInstallationStore(store, key, platform::unlocked).delete()) return false
-        synchronized(IntentStore.lock) {
-            if (!active) return false
-            for (name in listOf("record.json", "record.corrupt", "intent.stale.json", "intent.stale-wipe.json",
-                "intent.json", "record.json.tmp", "credential.bin.tmp", "intent.json.tmp", "record.corrupt.tmp")
-            ) if (!store.delete("$key/$name")) return false
-            if (!store.delete(key)) return false
-        }
+        val removed = MobileIndexStore(store).removeEnvironment(
+            key, outcome, clock.now(), wipe,
+            active = { active && platform.unlocked() },
+            clearMessages = { HightouchMessages.clearLocalState(context) },
+            deleteCredential = { KeystoreInstallationStore(store, key, platform::unlocked).delete() },
+            pendingWipe = { engine?.state?.wipe == true },
+        )
+        if (!removed) return false
         if (outcome !in setOf("confirmed", "no_server_record")) report("Push decommission failed")
         if (recovery) post { config.authHandler?.onInstallationReset(HightouchPushInstallationResetReason.CREDENTIAL_LOST) }
         unreadable = null
