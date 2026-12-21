@@ -57,6 +57,8 @@ object LegacyKotlin {
         identify("user", traits)
         check(HightouchPush.userId == "user")
 
+        val cached = HightouchMessage("cached")
+        check(cached.copy(messageId = "changed").messageId == "changed")
         val query = HightouchMessageQuery()
         HightouchMessages.isInitialized
         HightouchMessages.addListener(listener)

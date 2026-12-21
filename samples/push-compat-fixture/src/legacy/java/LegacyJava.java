@@ -61,6 +61,11 @@ public final class LegacyJava {
         identifyWithTraits.call("user", traits);
         if (!"user".equals(HightouchPush.getUserId())) throw new AssertionError();
 
+        HightouchMessage cached = new HightouchMessage("cached", null, null, null, null,
+                HightouchMessagePriority.DEFAULT, null, null, null, null, null, null, traits);
+        HightouchMessage updated = cached.copy("changed", null, null, null, null,
+                HightouchMessagePriority.DEFAULT, null, null, null, null, null, null, traits);
+        if (!"changed".equals(updated.getMessageId())) throw new AssertionError();
         HightouchMessageQuery query = new HightouchMessageQuery();
         HightouchMessages.isInitialized();
         HightouchMessages.addListener(listener);

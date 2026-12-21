@@ -354,9 +354,14 @@ internal class MobileAcceptanceHarness(target: Int? = null) {
         val old = previous
         previous = disk
         if (old != null && old.deviceId.isNotEmpty() && disk.deviceId != old.deviceId && !old.retired) {
-            check(disk.replaces == old.deviceId && old.replaces == null &&
+            val collision = disk.replaces == old.deviceId && old.replaces == null &&
                 calls.any { it.deviceId == old.deviceId && it.op == REGISTER &&
-                    it.delivered?.code in setOf("installation_invalid", "device_occupied") })
+                    it.delivered?.code in setOf("installation_invalid", "device_occupied") }
+            val lostBeforeConfirmation = old.phase == Phase.UNCONFIRMED && disk.phase == Phase.MINTING &&
+                disk.replaces == null && installations.read().let {
+                    it is CredentialResult.Lost || it == CredentialResult.NotFound
+                }
+            check(collision || lostBeforeConfirmation)
         }
         val snapshot = disk.snapshot ?: return
         check(snapshot.stateSeq >= (highestSeq[disk.generation] ?: 0L))

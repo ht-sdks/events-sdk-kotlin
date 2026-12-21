@@ -36,6 +36,7 @@ internal class MobileBinding private constructor(
     private val cachedToken: () -> String?,
     private val saveToken: (String) -> Unit,
     private val resumeLegacy: () -> Unit,
+    private val replacingPushBinding: Boolean,
 ) {
     val mobile = config.mobileRegion != null || config.mobileBaseUrl != null
     private val environment = MobileEnvironment.from(config)
@@ -245,7 +246,10 @@ internal class MobileBinding private constructor(
         }
         val messages = config.messages
         when {
-            messages == null || holdLegacy || mobile && off -> HightouchMessages.tearDown()
+            holdLegacy || mobile && off -> HightouchMessages.tearDown()
+            // A first legacy setup does not own an independently opened inbox. A rebind
+            // with messages omitted must always retire the preceding push coordinator.
+            messages == null -> if (mobile || replacingPushBinding) HightouchMessages.tearDown()
             !mobile -> HightouchMessages.initialize(analytics, context, messages)
             else -> HightouchMessages.initialize(analytics, context, messages, ::inboxScope) {
                 active && engine?.confirmFence(it) == true
@@ -381,7 +385,9 @@ internal class MobileBinding private constructor(
             context: Context, analytics: Analytics, config: HightouchPushConfig, previous: MobileBinding?,
             legacyId: () -> String?, cachedToken: () -> String?, saveToken: (String) -> Unit, resumeLegacy: () -> Unit,
         ): MobileBinding = disk {
-            val binding = MobileBinding(context, analytics, config, legacyId, cachedToken, saveToken, resumeLegacy)
+            val binding = MobileBinding(
+                context, analytics, config, legacyId, cachedToken, saveToken, resumeLegacy, previous != null,
+            )
             previous?.active = false
             try {
                 binding.resolve(previous)

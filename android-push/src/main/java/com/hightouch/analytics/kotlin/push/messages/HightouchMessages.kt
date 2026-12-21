@@ -538,6 +538,15 @@ object HightouchMessages {
         )
     }
 
+    // Kotlin callers compiled against 0.2.0 used this bridge when omitting identifier.
+    // Adding attributionId changed the generated $default descriptor despite @JvmOverloads.
+    @JvmStatic
+    @JvmSynthetic
+    @JvmName("trackClick\$default")
+    internal fun legacyTrackClick(messageId: String, identifier: String?, mask: Int, marker: Any?) {
+        trackClick(messageId, if (mask and 2 != 0) null else identifier, null)
+    }
+
     /**
      * Records that the user dismissed a message, then removes it from local storage. A later sync
      * won't bring it back. [attributionId] works as in [trackImpression].
