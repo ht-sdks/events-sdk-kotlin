@@ -17,6 +17,7 @@ internal data class UpsertOutcome(
     val insertedIds: List<String>,
     val updatedIds: List<String>,
     val removedIds: List<String>,
+    val applied: Boolean = true,
 )
 
 /**
@@ -92,6 +93,12 @@ internal class MessageStore(
         return db.rawQuery(sql, args).use { if (it.moveToFirst()) it.getInt(0) else 0 }
     }
 
+    /** Includes expired and undecodable rows: an empty reconcile would remove those too. */
+    fun hasRows(owner: MessageOwner): Boolean = db.rawQuery(
+        "SELECT 1 FROM ${MessageStoreSchema.TABLE} WHERE ${Col.OWNER_KEY} = ? LIMIT 1",
+        arrayOf(owner.storageKey),
+    ).use { it.moveToFirst() }
+
     /**
      * The owner predicate is unconditional: it is what keeps one user from reading another's rows.
      * Expiry is `expiresAt IS NULL OR expiresAt > now`, the complement of [pruneExpired]'s `<=`.
@@ -155,15 +162,21 @@ internal class MessageStore(
      * @param suppressing Ids to drop from [messages] (dismissed messages). Evaluated inside the
      * write lock: a dismissal records its id before queueing its delete, so any id recorded after
      * this read is deleted after this call.
+     * @param isStillCurrent Checked after acquiring the transaction, before even [suppressing]:
+     * that callback can prune the consumption log.
      */
     fun reconcile(
         messages: List<HightouchMessage>,
         owner: MessageOwner,
         maxStoredMessages: Int,
         nowMillis: Long = System.currentTimeMillis(),
+        isStillCurrent: () -> Boolean = { true },
         suppressing: () -> Set<String> = { emptySet() },
     ): UpsertOutcome = synchronized(writeLock) {
         db.inTransaction {
+            if (!isStillCurrent()) {
+                return@inTransaction UpsertOutcome(emptyList(), emptyList(), emptyList(), applied = false)
+            }
             val unexpired = messages.filter { message -> message.expiresAtMillis?.let { it > nowMillis } ?: true }
             val outcome = replaceAllLocked(unexpired, owner, nowMillis, suppressing(), maxStoredMessages)
             pruneExpiredLocked(nowMillis)
@@ -271,6 +284,11 @@ internal class MessageStore(
     // endregion
 
     // region Prune and delete
+
+    /** Decommission is app-wide, unlike a user's clearCachedMessages. */
+    fun clearAllOwners() = synchronized(writeLock) {
+        db.delete(MessageStoreSchema.TABLE, null, null)
+    }
 
     /**
      * Reclaims disk space used by expired rows, across owners. Space only: reads already hide

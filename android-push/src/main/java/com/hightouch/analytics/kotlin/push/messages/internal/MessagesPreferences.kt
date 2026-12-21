@@ -47,6 +47,9 @@ internal class MessagesPreferences(context: Context) {
         prefs.edit().clear().apply()
     }
 
+    /** Decommission cannot advance the durable removal phase until this write succeeds. */
+    fun clearDurably(): Boolean = prefs.edit().clear().commit()
+
     companion object {
         const val FILE_NAME = "hightouch_messages_prefs"
         const val KEY_DISMISSED = "dismissed"
