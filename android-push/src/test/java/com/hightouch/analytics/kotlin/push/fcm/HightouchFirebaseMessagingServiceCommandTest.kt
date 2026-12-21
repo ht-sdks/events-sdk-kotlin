@@ -118,15 +118,13 @@ class HightouchFirebaseMessagingServiceCommandTest {
     }
 
     @Test
-    fun `command push with no messageId is claimed, handled and shows no notification`() {
+    fun `command push with no messageId is claimed without tracking delivery or showing a notification`() {
         initialize()
 
         val claimed = deliver("""{"command":{"verb":"syncMessages"}}""")
 
         assertTrue(claimed)
-        val delivered = deliveredEvents()
-        assertEquals("the command must actually be handled, not dropped", 1, delivered.size)
-        assertEquals("syncMessages", delivered.single()["sync_reason"]?.jsonPrimitive?.content)
+        assertTrue(deliveredEvents().isEmpty())
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         assertTrue(shadowOf(nm).allNotifications.isEmpty())
     }

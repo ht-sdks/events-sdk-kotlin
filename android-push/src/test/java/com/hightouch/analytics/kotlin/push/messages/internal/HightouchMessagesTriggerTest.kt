@@ -9,20 +9,16 @@ import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.messages.HightouchSyncOutcome
 import com.hightouch.analytics.kotlin.push.messages.messagesAnalytics
 import io.mockk.verify
-import io.mockk.verifyOrder
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -53,13 +49,18 @@ class HightouchMessagesTriggerTest {
         PushPreferences(context).clear()
     }
 
-    private fun syncCommand(extra: String = "") =
-        HTMessageCommand.parse(mapOf("hightouch" to """{"messageId":"push-1","command":{"verb":"syncMessages"$extra}}"""))!!
+    private fun syncCommand() =
+        HTMessageCommand.parse(mapOf("hightouch" to """{"messageId":"push-1","command":{"verb":"syncMessages"}}"""))!!
 
     private fun deliveredEvents(): List<JsonObject> {
         val captured = CopyOnWriteArrayList<JsonObject>()
         verify(atLeast = 0) { analytics.track("CEP Engagement Events", capture(captured), any()) }
         return captured.filter { it["provider_event_type"]?.jsonPrimitive?.content == "delivered" }
+    }
+
+    private fun assertNoDeliveryOrFlush() {
+        assertTrue(deliveredEvents().isEmpty())
+        verify(exactly = 0) { analytics.flush() }
     }
 
     private fun run(
@@ -77,17 +78,15 @@ class HightouchMessagesTriggerTest {
     @Test
     fun `completion fires exactly once for a command`() {
         assertEquals(listOf(HightouchMessagesTrigger.Result.NO_DATA), run(syncCommand()))
+        assertNoDeliveryOrFlush()
     }
 
     @Test
-    fun `changed sync completes new data with its message count`() {
+    fun `changed sync reports new data without tracking delivery`() {
         val results = run(syncCommand(), sync = { _, cb -> cb(HightouchSyncOutcome.Changed(3)) })
 
         assertEquals(listOf(HightouchMessagesTrigger.Result.NEW_DATA), results)
-        val delivered = deliveredEvents().single()
-        assertEquals(3, delivered["message_count"]?.jsonPrimitive?.int)
-        assertEquals("syncMessages", delivered["sync_reason"]?.jsonPrimitive?.content)
-        assertEquals("push-1", delivered["push_message_id"]?.jsonPrimitive?.content)
+        assertNoDeliveryOrFlush()
     }
 
     @Test
@@ -95,43 +94,7 @@ class HightouchMessagesTriggerTest {
         val results = run(syncCommand(), sync = { _, cb -> cb(HightouchSyncOutcome.Failed(IOException("timeout"))) })
 
         assertEquals(listOf(HightouchMessagesTrigger.Result.FAILED), results)
-    }
-
-    @Test
-    fun `delivered is tracked and flushed before the completion`() {
-        var flushedBeforeCompletion = false
-        HightouchMessagesTrigger.handle(
-            syncCommand(),
-            { flushedBeforeCompletion = runCatching { verify(exactly = 1) { analytics.flush() } }.isSuccess },
-            { true }, { true }, 5_000,
-            { _, cb -> cb(HightouchSyncOutcome.Unchanged) },
-        )
-
-        verifyOrder {
-            analytics.track("CEP Engagement Events", any<JsonObject>(), any())
-            analytics.flush()
-        }
-        assertTrue(flushedBeforeCompletion)
-    }
-
-    @Test
-    fun `delivered carries the advisory hints and omits absent ones`() {
-        val command = HTMessageCommand.parse(
-            mapOf(
-                "hightouch" to """{"command":{"verb":"syncMessages","reason":"campaign_send",""" +
-                    """"messageIds":["m1"],"locationIds":["home"],"syncToken":"t"},""" +
-                    """"messageContext":{"campaignId":"camp-1"}}""",
-            ),
-        )!!
-        run(command)
-
-        val delivered = deliveredEvents().single()
-        assertEquals("campaign_send", delivered["reason"]?.jsonPrimitive?.content)
-        assertEquals("m1", delivered["message_ids"]?.jsonArray?.single()?.jsonPrimitive?.content)
-        assertEquals("home", delivered["location_ids"]?.jsonArray?.single()?.jsonPrimitive?.content)
-        assertEquals("t", delivered["sync_token"]?.jsonPrimitive?.content)
-        assertEquals("camp-1", delivered["campaignId"]?.jsonPrimitive?.content)
-        assertNull("no push messageId on the wire", delivered["push_message_id"])
+        assertNoDeliveryOrFlush()
     }
 
     @Test
@@ -154,9 +117,7 @@ class HightouchMessagesTriggerTest {
         assertTrue(syncReturned.await(2, TimeUnit.SECONDS))
 
         assertEquals(listOf(HightouchMessagesTrigger.Result.NO_DATA), results)
-        val delivered = deliveredEvents().single()
-        assertEquals(0, delivered["message_count"]?.jsonPrimitive?.int)
-        verify(exactly = 1) { analytics.flush() }
+        assertNoDeliveryOrFlush()
     }
 
     @Test
