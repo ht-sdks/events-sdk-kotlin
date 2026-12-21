@@ -423,15 +423,20 @@ internal class MobileBinding private constructor(
                 put("linkVersion", it.linkVersion.toString())
                 put("tokenVersion", it.tokenVersion.toString())
                 put("providerStatus", it.providerStatus)
-                put("guestPaused", it.guestPaused.toString())
+                it.guestPaused?.let { paused -> put("guestPaused", paused.toString()) }
                 put("linkVerified", it.linkVerified.toString())
             }
         }
     }
 
-    fun close() = synchronized(transition) {
+    private fun deactivate() {
         active = false
+        if (mobile) analytics.setPushResumeListener(null)
         scope.cancel()
+    }
+
+    fun close() = synchronized(transition) {
+        deactivate()
         engine?.close()
         MobileSafetyWorker.state = null
         EngineLock.resetForTesting()
@@ -457,9 +462,14 @@ internal class MobileBinding private constructor(
                 val binding = MobileBinding(
                     context, analytics, config, legacyId, cachedToken, saveToken, resumeLegacy, previous != null,
                 )
-                previous?.active = false
-                previous?.scope?.cancel()
+                previous?.deactivate()
                 binding.resolve(previous)
+                if (binding.mobile) {
+                    // Logout and wipe can be journaled while the analytics kill switch is off.
+                    analytics.setPushResumeListener {
+                        binding.scope.launch { binding.wake() }
+                    }
+                }
                 if (previous?.engine !== binding.engine) previous?.engine?.close()
                 binding
             }

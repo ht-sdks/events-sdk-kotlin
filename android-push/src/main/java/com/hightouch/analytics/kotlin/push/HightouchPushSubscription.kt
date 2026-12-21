@@ -7,7 +7,7 @@ class HightouchPushSubscription(
     val topicId: String,
     val status: HightouchPushSubscriptionStatus,
     val source: Source,
-    /** Whether delivery is paused for this guest topic, or null for profiles. */
+    /** Present only when the server includes the guest delivery pause flag. */
     val guestPaused: Boolean?,
     val version: HightouchPushConsentVersion,
 ) {

@@ -95,7 +95,7 @@ internal object AttemptResolver {
         val optional = metadata.takeUnless { omit }
         val body = when (op) {
             Operation.REGISTER -> MobileBodies.register(
-                r.deviceId, requireNotNull(observation).token, optional, startPaused = sessionId != null,
+                r.deviceId, requireNotNull(observation).token, optional, startLinkIntent = sessionId != null,
             )
             Operation.TOKEN -> MobileBodies.token(r.deviceId, requireNotNull(observation).token, expected, optional)
             Operation.LINK_INTENT -> MobileBodies.linkIntent(r.deviceId, expected)
@@ -150,7 +150,7 @@ internal object AttemptResolver {
             tokenVersion = data.version("tokenVersion", 1) ?: return r,
             stateSeq = seq,
             providerStatus = data.text("providerStatus") ?: return r,
-            guestPaused = data.flag("guestPaused") ?: return r,
+            guestPaused = data.flag("guestPaused"),
             linkVerified = data.flag("linkVerified") ?: return r,
             intentRequestId = data.text("intentRequestId"),
             linkRequestId = data.text("linkRequestId"),
@@ -191,9 +191,14 @@ internal object AttemptResolver {
                 // The receipt proves an installation address, independent of the current user.
                 r.wiping -> done
                 receipt && snapshot.tokenVersion == attempt.resulting -> {
-                    val token = attempt.body?.jsonObjectOrNull()?.text("token") ?: return done
+                    val body = attempt.body?.jsonObjectOrNull() ?: return done
+                    val token = body.text("token") ?: return done
                     val metadataHash = attempt.metadataHash ?: return done
+                    // The receipt can arrive with a newer snapshot or after a user switch.
+                    val ownsIntent = current && op == Operation.REGISTER && body.flag("startLinkIntent") == true &&
+                        snapshot.linkState == "link_pending" && snapshot.intentRequestId == attempt.key
                     done.copy(
+                        pendingSession = if (ownsIntent) attempt.sessionId else done.pendingSession,
                         ack = Ack(MobileHash.sha256(token), token.takeLast(4), metadataHash, snapshot.tokenVersion, now),
                         suppressedMetadataHash = metadataHash.takeIf { attempt.omittedMetadata },
                     )

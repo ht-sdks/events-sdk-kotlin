@@ -43,7 +43,7 @@ internal data class Snapshot(
     val tokenVersion: Long,
     val stateSeq: Long,
     val providerStatus: String,
-    val guestPaused: Boolean,
+    val guestPaused: Boolean? = null,
     val linkVerified: Boolean,
     val intentRequestId: String? = null,
     val linkRequestId: String? = null,

@@ -30,7 +30,7 @@ internal class FakeMobileServer(
 ) : MobileTransport {
     enum class Policy { OFF, WARN, ENFORCE }
 
-    class Device(val credential: InstallationCredential, var token: String, var paused: Boolean) {
+    class Device(val credential: InstallationCredential, var token: String) {
         var seq = 1L
         var tokenVersion = 1L
         var linkVersion = 0L
@@ -62,7 +62,6 @@ internal class FakeMobileServer(
             link = newLink
             user = subject
             this.verified = verified
-            paused = true
             if (newLink == null) choices.clear()
             linkVersion++
             seq++
@@ -205,7 +204,7 @@ internal class FakeMobileServer(
         }
         val token = fields.text("token")
         val owner = devices.values.firstOrNull { !it.revoked && it.token == token && it !== existing }
-        val device = existing ?: Device(credential, checkNotNull(token), fields.flag("startPaused") == true)
+        val device = existing ?: Device(credential, checkNotNull(token))
         if ((request.linkVersion ?: fields.version("expectedLinkVersion") ?: device.linkVersion) != device.linkVersion) {
             return failure(409, "stale_link")
         }
@@ -213,10 +212,8 @@ internal class FakeMobileServer(
         when (op) {
             REGISTER -> {
                 if (existing != null) return failure(409, "device_occupied")
-                if (owner != null) {
-                    owner.revoked = true
-                    device.paused = true
-                }
+                owner?.revoked = true
+                if (fields.flag("startLinkIntent") == true) device.intent = key
                 devices[id] = device
             }
             TOKEN -> {
@@ -280,7 +277,6 @@ internal class FakeMobileServer(
             put("consentVersion", choice.version)
             put("consentStatus", choice.status)
             put("source", if (choice.writes == 0) "default" else "explicit")
-            if (device != null) put("guestPaused", device.paused && choice.writes == 0)
         })
     }
 
@@ -292,7 +288,6 @@ internal class FakeMobileServer(
             put("stateSeq", device.seq)
             put("linkState", device.state)
             put("providerStatus", device.provider)
-            put("guestPaused", device.paused)
             put("linkVerified", device.verified)
             device.intent?.let { put("intentRequestId", it) }
             device.link?.let { put("linkRequestId", it) }

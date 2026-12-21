@@ -27,6 +27,14 @@ internal class MobileResponseTest {
         )
 
     @Test
+    fun `current snapshots omit the legacy guest pause flag`() {
+        val current = snapshot.replace("\"guestPaused\":true,", "")
+        assertTrue(decode(write, "$current,$receipt").success)
+        assertTrue(decode(probe, current, "unchanged").success)
+        assertTrue(decode(probe, "$current,\"guestPaused\":null").ambiguous)
+    }
+
+    @Test
     fun `only a complete nested receipt proves a write even when outer ID matches`() {
         for (operation in listOf(Operation.REGISTER, Operation.TOKEN, Operation.LINK_INTENT, Operation.LINK, Operation.UNLINK)) {
             val request = MobileRequest(env, operation, credential, idempotencyKey = key)
@@ -112,7 +120,7 @@ internal class MobileResponseTest {
     }
 
     @Test
-    fun `full subscriptions bind to the requested topic and guest pause must be boolean`() {
+    fun `full subscriptions validate the topic and any legacy guest pause flag`() {
         val fields = """"topicId":"$topic","consentStatus":"subscribed","source":"explicit","consentVersion":"opaque""""
         for (operation in listOf(Operation.GUEST_READ, Operation.GUEST_UPDATE, Operation.PROFILE_READ, Operation.PROFILE_UPDATE)) {
             val request = MobileRequest(env, operation, body = """{"topicId":"$topic"}""")
@@ -125,7 +133,7 @@ internal class MobileResponseTest {
             assertTrue(decode(request, data.replace("explicit", "unknown")).ambiguous)
             assertTrue(decode(request, data.replace("opaque", "")).ambiguous)
             if (!operation.profile) {
-                assertTrue(decode(request, fields).ambiguous)
+                assertTrue(decode(request, fields).success)
                 assertTrue(decode(request, data.replace("false", "0")).ambiguous)
             }
         }

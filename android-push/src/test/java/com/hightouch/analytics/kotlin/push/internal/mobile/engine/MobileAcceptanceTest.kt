@@ -69,6 +69,18 @@ class MobileAcceptanceTest {
         }
     }
 
+    @Test fun `a signed-in first registration goes directly to link`() = handset {
+        providerToken = null
+        start()
+        turn { identify("A") }
+        turn { rotate() }
+        assertEquals(Link.Linked("A", true), state.linkState)
+        val registration = server.calls(REGISTER).single()
+        assertEquals(true, registration.fields.flag("startLinkIntent"))
+        assertTrue(server.calls(LINK_INTENT).isEmpty())
+        assertEquals(registration.key, server.calls(LINK).single().fields.text("intentRequestId"))
+    }
+
     @Test fun `first mint, link, rotate, switch and logout survive every cut`() = sweep {
         start()
         turn { identify("A") }
@@ -460,7 +472,7 @@ class MobileAcceptanceTest {
             advance(10_001)
             assertEquals(Phase.CONFIRMED, record.phase)
             assertEquals(if (id == null) null else "A", device.user)
-            assertTrue(server.calls(REGISTER).all { (it.fields.flag("startPaused") == true) == (id != null) })
+            assertTrue(server.calls(REGISTER).all { (it.fields.flag("startLinkIntent") == true) == (id != null) })
             assertTrue(cleanups.isNotEmpty())
             for ((migration, token) in cleanups) {
                 assertEquals(id, migration.legacyDeviceId)
@@ -489,7 +501,7 @@ class MobileAcceptanceTest {
             }
             assertEquals("guest", device.state)
             assertEquals(1, server.calls(REGISTER).count { it.answer?.outcome == "applied" })
-            assertTrue(server.calls(REGISTER).all { it.fields.flag("startPaused") == null })
+            assertTrue(server.calls(REGISTER).all { it.fields.flag("startLinkIntent") == null })
             assertTrue(calls.all { it.op == REGISTER || it.op == STATE })
         }
     }

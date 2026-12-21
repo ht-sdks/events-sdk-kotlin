@@ -84,6 +84,9 @@ internal class MobileResponse(
 
         private fun JsonObject.hasValue(key: String) = key in this && this[key] !is JsonNull
 
+        // Older gateways included a pause flag on both device and guest responses.
+        private fun JsonObject.validGuestPause() = "guestPaused" !in this || flag("guestPaused") != null
+
         private fun validSnapshot(request: MobileRequest, outcome: String, data: JsonObject): Boolean {
             if (outcome !in setOf("applied", "duplicate", "unchanged", "warning")) return false
             val credential = request.credential ?: return false
@@ -91,7 +94,7 @@ internal class MobileResponse(
                 data.text("linkState") !in setOf("guest", "link_pending", "linked") ||
                 data.text("providerStatus") !in setOf("active", "unregistered", "invalid") ||
                 data.version("linkVersion") == null || data.version("tokenVersion", 1) == null ||
-                data.version("stateSeq", 1) == null || data.flag("guestPaused") == null ||
+                data.version("stateSeq", 1) == null || !data.validGuestPause() ||
                 data.flag("linkVerified") == null
             ) return false
             for (id in listOf("intentRequestId", "linkRequestId")) {
@@ -118,7 +121,7 @@ internal class MobileResponse(
             return outcome in setOf("applied", "unchanged") && data.text("topicId") == topic &&
                 data.text("consentStatus") in setOf("subscribed", "unsubscribed") &&
                 data.text("source") in setOf("default", "explicit") &&
-                (request.operation.profile || data.flag("guestPaused") != null)
+                (request.operation.profile || data.validGuestPause())
         }
     }
 }
