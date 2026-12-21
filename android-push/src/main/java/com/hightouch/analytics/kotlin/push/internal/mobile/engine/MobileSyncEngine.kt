@@ -69,7 +69,7 @@ internal class MobileSyncEngine(
     private var attempts = 0
     private var missingRetry = true
     @Volatile private var needsResolution = true
-    private var launchProbe = true
+    private var launchProbe = initial.record.phase == Phase.CONFIRMED
     private var requestedRotation = false
     private var fetchAfterStart = false
     private val launchEpoch = initial.record.retirementEpoch
@@ -112,7 +112,7 @@ internal class MobileSyncEngine(
             val start = System.nanoTime()
             val durable = intents.write(next, stale, wipe)
             slowestWrite = maxOf(slowestWrite, (System.nanoTime() - start) / 1_000_000)
-            state = MobileState(next, old.record, durable)
+            state = MobileState(next, old.record, durable, pendingToken?.hash)
             old
         }
         if (before.session != state.session || wipe || before.intent.logoutRevision != state.intent.logoutRevision) {
@@ -206,6 +206,11 @@ internal class MobileSyncEngine(
             ) return
             pendingToken = TokenObservation(token, true, sequence.incrementAndGet(), launchId,
                 bindingEpoch, r.retirementEpoch, explicit)
+            // A link response can arrive before the engine folds this observation into its record.
+            // Close the previous inbox fence immediately, including for an in-flight inbox response.
+            synchronized(IntentStore.lock) {
+                state = MobileState(state.intent, r, state.durable, pendingToken?.hash)
+            }
             host.saveToken(token)
         }
         if (explicit) unblock = true
@@ -252,7 +257,7 @@ internal class MobileSyncEngine(
         }
         storageError = false
         val before = synchronized(IntentStore.lock) {
-            state.also { state = MobileState(it.intent, next, it.durable) }
+            state.also { state = MobileState(it.intent, next, it.durable, pendingToken?.hash) }
         }
         deletionChanged(before)
         if (state.inboxFence != null && state.inboxFence != before.inboxFence) host.fenceChanged()
@@ -395,7 +400,7 @@ internal class MobileSyncEngine(
             Operation.REGISTER in r.attempts)
         if (resolution == Resolution.UNAVAILABLE) {
             if (pending && enabled) host.enqueue(true)
-            if (!corrupt && assessment.health != r.credentialHealth) commit(r.copy(credentialHealth = assessment.health))
+            if (!corrupt) commit(state.merge().copy(credentialHealth = assessment.health))
             return false
         }
         if (corrupt) records.preserveCorrupt()
@@ -592,6 +597,7 @@ internal class MobileSyncEngine(
         if (action.fastPath) journal = journal.copy(barrier = r.barrier!!.copy(fastPathUsed = true))
         if (!commit(journal)) return false
         if (jwt != null) jwts.markLinkTried(snapshot, jwt)
+        if (op == Operation.LINK && jwt == null) missingRetry = false
         val request = AttemptResolver.request(r, attempt, secret, jwt)
         val response = exchange(request, safety) ?: return false
         if (!synchronizedState || !enabled || !safety && !collection) return false
@@ -796,8 +802,19 @@ internal class MobileSyncEngine(
     override suspend fun sendConsent(
         request: MobileRequest, safety: Boolean, beforeSend: () -> Boolean,
     ): MobileResponse? = slot.withLock {
+        // The coordinator owns this coroutine after handoff. Do not queue another async
+        // child between binding the version and dispatch, or apply the lifecycle collection
+        // gate to unsubscribe/prepare. Profile requests need no installation credential.
+        if (!synchronizedState && !corrupt && !commit(state.merge())) return@withLock null
         if (!enabled || !beforeSend()) return@withLock null
-        val response = exchange(request, true) ?: return@withLock null
+        val response = try {
+            transport.send(request)
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            MobileResponse(0)
+        } catch (_: Exception) {
+            MobileResponse(0)
+        }
         if (response.code == "installation_invalid" && request.credential != null) invalidate()
         if (response.code == "stale_link" && request.credential != null && commit(r.copy(stateReadOwed = true))) wake()
         if (response.status == 429 || response.status == 503) {

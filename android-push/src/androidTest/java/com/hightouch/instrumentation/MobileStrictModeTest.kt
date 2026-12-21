@@ -17,6 +17,7 @@ import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus.SUBSCRIBED
+import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -64,6 +65,9 @@ class MobileStrictModeTest {
             StrictMode.setThreadPolicy(policy.build())
         }
         try {
+            // Positive control for both capture mechanisms, in its own looper turn. A broken
+            // listener or a logcat filter that silently loses stack traces must fail the run.
+            instrumentation.runOnMainSync { captureControl(context.applicationInfo.sourceDir) }
             runBlocking {
                 withTimeout(45_000) {
                     withContext(Dispatchers.Main) {
@@ -92,8 +96,13 @@ class MobileStrictModeTest {
             val main = Regex("""\s$pid\s+$pid\s+[A-Z]\s+StrictMode""")
             log.substringAfter(marker).lineSequence().filter(main::containsMatchIn).forEach(violations::add)
         }
+        assertTrue("No StrictMode control trace", violations.any { "MobileStrictModeTest.captureControl" in it })
         val sdkViolations = violations.filter { sdkFrame in it }
         assertTrue(sdkViolations.joinToString("\n"), sdkViolations.isEmpty())
+    }
+
+    private fun captureControl(apk: String) {
+        FileInputStream(apk).use { it.read() }
     }
 
     private suspend fun exerciseSurface(callbacks: CountDownLatch) = with(HightouchPush) {

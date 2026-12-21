@@ -108,13 +108,14 @@ internal object CepEventTracking {
         val route = if (analytics == null || appId == null || deviceId === DeviceIdOverride.FromBinding) {
             HightouchPush.cepRoute ?: return
         } else null
-        val target = analytics ?: route!!.analytics
+        val target = analytics ?: route?.analytics ?: return
+        val applicationId = appId ?: route?.appId ?: return
         val id = when (deviceId) {
-            DeviceIdOverride.FromBinding -> route!!.deviceId()
+            DeviceIdOverride.FromBinding -> route?.deviceId?.invoke()
             is DeviceIdOverride.Explicit -> deviceId.id
             DeviceIdOverride.Omit -> null
         }
-        val merged = mergedProperties(properties, messageContext, channel, appId ?: route!!.appId, id)
+        val merged = mergedProperties(properties, messageContext, channel, applicationId, id)
         if (bypassDataCollection) {
             target.trackBypassingDataCollection(name, merged, enrichment)
         } else {

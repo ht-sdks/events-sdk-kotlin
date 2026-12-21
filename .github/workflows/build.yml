@@ -33,6 +33,11 @@ jobs:
           :core:build :android:build :android-push:build
           :samples:kotlin-android-push-app:assembleDebug
           :samples:push-compat-fixture:assembleDebug :samples:push-compat-fixture:testDebugUnitTest
+      - name: Verify push API, source references and published binary compatibility
+        run: |
+          python3 samples/push-compat-fixture/check-compat.py api
+          python3 samples/push-compat-fixture/check-compat.py references
+          python3 samples/push-compat-fixture/check-compat.py binary
 
   emulator:
     runs-on: ubuntu-22.04

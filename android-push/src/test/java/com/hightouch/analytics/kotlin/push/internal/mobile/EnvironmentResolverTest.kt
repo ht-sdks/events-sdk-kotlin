@@ -4,8 +4,10 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.EnvironmentResolution
 import com.hightouch.analytics.kotlin.push.internal.mobile.EnvironmentResolution.Ready
 import com.hightouch.analytics.kotlin.push.internal.mobile.EnvironmentResolution.Unavailable
 import com.hightouch.analytics.kotlin.push.internal.mobile.EnvironmentResolution.Unreadable
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.Barrier
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.IntentStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.IntentTestFiles
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.Kind
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.MigrationSeed
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileIntent
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileRecord
@@ -217,7 +219,11 @@ class EnvironmentResolverTest {
     @Test
     fun `removing or decommission record wins even if intent not yet marked`() {
         val saved = create()
-        for (state in listOf(MobileRecord(a, removing = true), MobileRecord(a, decommission = true))) {
+        for (state in listOf(
+            MobileRecord(a, removing = true),
+            MobileRecord(a, decommission = true),
+            MobileRecord(a, barrier = Barrier(1, Kind.DECOMMISSION))
+        )) {
             assertTrue(store.write(saved))
             assertTrue(MobileRecordStore(files, key).write(state))
             assertTrue((resume() as Ready).intent.decommission)
@@ -276,6 +282,24 @@ class EnvironmentResolverTest {
         assertTrue(result.intent.decommission)
         assertTrue(result.collectionOff)
         assertFalse((store.read() as ReadResult.Ok).value.decommission)
+    }
+
+    @Test
+    fun `only a leaving intent with no record or credential can resume removal from index`() {
+        create()
+        val at = Stamp(100, 50, 1)
+        assertTrue(index.recordDecommission(key, "credential_lost", at, false))
+        val active = resume() as Ready
+        assertFalse(active.intent.decommission)
+        assertSame(ReadResult.Missing, active.record)
+        assertSame(ReadResult.Missing, (resume(b) as Ready).record)
+        files.put("$key/credential.bin", "opaque")
+        assertSame(ReadResult.Missing, (resume(b) as Ready).record)
+        files.delete("$key/credential.bin")
+        val restored = ((resume(b) as Ready).record as ReadResult.Ok).value
+        assertTrue(restored.removing)
+        assertEquals("credential_lost", restored.deletion)
+        assertSame(ReadResult.Missing, files.read(record))
     }
 
     @Test

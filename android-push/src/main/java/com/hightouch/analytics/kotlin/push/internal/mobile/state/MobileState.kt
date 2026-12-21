@@ -11,6 +11,7 @@ internal class MobileState(
     val intent: MobileIntent,
     val record: MobileRecord,
     val durable: Boolean = true,
+    private val incomingHash: String? = null,
 ) {
     val leaving = intent.decommission || record.decommission || record.removing
     val wipe = intent.wipeRevision > record.wipeResolvedRevision
@@ -45,7 +46,8 @@ internal class MobileState(
         val ack = record.ack ?: return null
         if (!durable || !linked || logout || wipe || record.wiping || record.phase != Phase.CONFIRMED ||
             snapshot.providerStatus != "active" || snapshot.tokenVersion != ack.tokenVersion ||
-            record.observed?.hash != ack.hash || !MobileValidation.headerExact(owner.userId)
+            record.observed?.hash != ack.hash || incomingHash != null && incomingHash != ack.hash ||
+            !MobileValidation.headerExact(owner.userId)
         ) return null
         return listOf(intent.environment.key, record.generation, owner.id, snapshot.linkRequestId,
             snapshot.tokenVersion, ack.hash).joinToString(":")
