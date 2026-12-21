@@ -57,6 +57,7 @@ open class Analytics protected constructor(
 
     private val dataCollectionPersistMutex = Mutex()
 
+    @Volatile
     var enabled = true
         set(value) {
             field = value
