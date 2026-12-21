@@ -100,8 +100,8 @@ class MobileStrictModeTest {
         } finally {
             instrumentation.runOnMainSync {
                 StrictMode.setThreadPolicy(old)
-                HightouchPush.resetForTesting()
             }
+            HightouchPush.resetForTesting()
             analytics.shutdown()
         }
         if (Build.VERSION.SDK_INT < 28) {
