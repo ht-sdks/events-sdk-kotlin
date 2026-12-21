@@ -3,6 +3,7 @@ package com.hightouch.analytics.kotlin.push.internal.mobile
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 import android.os.StrictMode
@@ -64,9 +65,13 @@ internal class MobilePlatform(private val context: Context) {
         }
     }
 
-    @Suppress("DEPRECATION")
     fun freshInstall(): Boolean = try {
-        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        val info = if (Build.VERSION.SDK_INT >= 33) {
+            context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }
         info.firstInstallTime == info.lastUpdateTime
     } catch (_: Exception) {
         // A failed lookup must not let a potentially restored token bypass the restore guard.

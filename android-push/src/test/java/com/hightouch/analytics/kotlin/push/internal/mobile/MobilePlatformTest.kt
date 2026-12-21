@@ -3,6 +3,7 @@ package com.hightouch.analytics.kotlin.push.internal.mobile
 import android.app.ActivityManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageInfo
 import android.os.Process
 import android.os.UserManager
 import java.io.File
@@ -36,6 +37,27 @@ class MobilePlatformTest {
         }
     }
     private val platform by lazy { MobilePlatform(context) }
+
+    @Test
+    @Config(sdk = [23, 33])
+    fun freshInstallDistinguishesUpdatesAndFailsClosedOnMissingPackages() {
+        val app = object : ContextWrapper(context) {
+            override fun getPackageName() = "com.hightouch.fixture"
+        }
+        val fixture = MobilePlatform(app)
+        assertTrue(fixture.freshInstall())
+        fun install(updatedAt: Long) {
+            shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+                packageName = app.packageName
+                firstInstallTime = 100L
+                lastUpdateTime = updatedAt
+            })
+        }
+        install(100L)
+        assertTrue(fixture.freshInstall())
+        install(200L)
+        assertFalse(fixture.freshInstall())
+    }
 
     @Test
     fun customProcessAndUnlockAreRecheckedWithoutCreatingStorage() {

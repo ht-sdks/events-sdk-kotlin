@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.core.app.NotificationCompat
+import androidx.core.os.BundleCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.WorkManager
@@ -191,7 +192,7 @@ class HightouchNotificationPresenterTest {
         assertEquals(listOf("https://x/i.png"), urlsRequested)
         val notification = Shadows.shadowOf(nm).allNotifications.single()
         // BigPictureStyle sets EXTRA_PICTURE under the hood
-        val picture = notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE)
+        val picture = BundleCompat.getParcelable(notification.extras, Notification.EXTRA_PICTURE, Bitmap::class.java)
         assertNotNull(picture)
     }
 
@@ -209,7 +210,7 @@ class HightouchNotificationPresenterTest {
 
         assertTrue(claimed)
         val notification = Shadows.shadowOf(nm).allNotifications.single()
-        val picture = notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE)
+        val picture = BundleCompat.getParcelable(notification.extras, Notification.EXTRA_PICTURE, Bitmap::class.java)
         assertNull(picture)
     }
 
@@ -303,6 +304,7 @@ class HightouchNotificationPresenterTest {
         HightouchNotificationPresenter.handle(context, msg) { null }
 
         val notification = Shadows.shadowOf(nm).allNotifications.single()
+        @Suppress("DEPRECATION") // Assert the legacy field isn't used to override the channel.
         assertEquals(NotificationCompat.PRIORITY_DEFAULT, notification.priority)
     }
 
@@ -399,6 +401,7 @@ class HightouchNotificationPresenterTest {
 
         HightouchNotificationPresenter.handle(context, msg) { null }
 
+        @Suppress("DEPRECATION") // Check the legacy per-notification sound is left unset.
         assertNull(Shadows.shadowOf(nm).allNotifications.single().sound)
     }
 

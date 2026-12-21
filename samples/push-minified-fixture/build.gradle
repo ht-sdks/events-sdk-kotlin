@@ -18,6 +18,7 @@ android {
             // Use the normal test signing configuration but exercise the SDK's consumer rules.
             debuggable false
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
