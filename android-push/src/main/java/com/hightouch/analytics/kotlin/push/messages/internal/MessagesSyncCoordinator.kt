@@ -10,6 +10,7 @@ import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -62,7 +63,7 @@ internal class MessagesSyncCoordinator(
         return Flight(owner ?: return null, deviceToken ?: return null, fence ?: return null)
     }
 
-    private class FollowUp(
+    private class SyncRequest(
         val force: Boolean,
         val updatesCooldown: Boolean,
         val completions: List<SyncCompletion>,
@@ -79,8 +80,8 @@ internal class MessagesSyncCoordinator(
     private var firstSeenAt = 0L
     private var revalidation: Job? = null
 
-    /** Re-resolves the owner when it starts. */
-    private var queuedFollowUp: FollowUp? = null
+    /** Remains reserved across completion delivery and re-resolving the owner. */
+    private var queuedFollowUp: SyncRequest? = null
 
     /**
      * [completion] always runs via [callbackPoster]. Skipped syncs report an empty success.
@@ -88,7 +89,7 @@ internal class MessagesSyncCoordinator(
      * incomplete (see `HightouchMessages.identityDidChange`).
      */
     fun sync(force: Boolean, updatesCooldown: Boolean = true, completion: SyncCompletion? = null) {
-        begin(force, updatesCooldown, listOfNotNull(completion))
+        begin(SyncRequest(force, updatesCooldown, listOfNotNull(completion)))
     }
 
     /** Detach synchronously. Even a transport stuck in a blocking call cannot hold up callers. */
@@ -100,6 +101,8 @@ internal class MessagesSyncCoordinator(
             inFlightCompletions = emptyList()
             queuedFollowUp = null
             inFlight = null
+            inFlightForced = false
+            revalidation = null
             all
         }
         scope.cancel()
@@ -113,79 +116,106 @@ internal class MessagesSyncCoordinator(
     private fun isCurrent(flight: Flight): Boolean =
         !closed && isBound() && (mobileScope == null || (gatesOpen() && mobileScope().flight() == flight))
 
-    private fun begin(
-        force: Boolean,
-        updatesCooldown: Boolean,
-        completions: List<SyncCompletion>,
-        expected: Flight? = null,
-    ) {
-        if (closed || !isBound()) return deliverResult(unchanged(), completions)
-        val enabled = gatesOpen()
-        // Resolve legacy providers outside the lock. Mobile uses one immutable snapshot.
-        val snapshot = mobileScope?.invoke()
-        val flight = if (snapshot != null) {
-            snapshot.flight()
-        } else if (enabled) {
-            val owner = ownerProvider(analytics)
-            val token = deviceTokenProvider()
-            if (owner?.kind == MessageOwner.Kind.USER_ID && !token.isNullOrEmpty()) Flight(owner, token, null) else null
-        } else null
-        synchronized(lock) {
-            if (closed || !isBound() || (expected != null && expected != flight)) {
-                return deliverResult(unchanged(), completions)
-            }
-            if (snapshot != null && observedFlight != flight) {
-                revalidation?.cancel()
-                revalidation = null
-                observedFlight = flight
-                firstSeenAt = elapsedMillis()
-            }
-            if (!enabled || flight == null) {
-                if (mobileScope != null && force && expected == null) forceWhenReady = true
-                return deliverResult(unchanged(), completions)
-            }
-            val forced = force || forceWhenReady
-            forceWhenReady = false
-            val stamp = updatesCooldown || (mobileScope != null && forced)
-
-            val flying = inFlight
-            if (flying != null) {
-                val same = if (mobileScope == null) flying.owner == flight.owner else flying == flight
-                if (same && !forced) {
-                    inFlightCompletions = inFlightCompletions + completions
-                } else {
-                    val pending = queuedFollowUp
-                    val forceNext = forced || pending?.force == true || (mobileScope != null && inFlightForced)
-                    queuedFollowUp = FollowUp(
-                        force = forceNext,
-                        updatesCooldown = (mobileScope != null && forceNext) || (stamp && pending?.updatesCooldown != false),
-                        completions = (pending?.completions ?: emptyList()) + completions,
-                    )
+    /** A null request drains the reserved follow-up. Only finish() does this. */
+    private fun begin(incoming: SyncRequest?, expected: Flight? = null) {
+        while (true) {
+            val request = incoming ?: synchronized(lock) { queuedFollowUp } ?: return
+            val bound = !closed && isBound()
+            val enabled = bound && gatesOpen()
+            val flight = when {
+                !bound -> null
+                mobileScope != null -> mobileScope().flight()
+                !enabled -> null
+                else -> {
+                    val owner = ownerProvider(analytics)
+                    val token = deviceTokenProvider()
+                    if (owner?.kind == MessageOwner.Kind.USER_ID && !token.isNullOrEmpty()) Flight(owner, token, null) else null
                 }
-                return
             }
-
-            val lastSyncedAt = if (preferences.lastSyncedOwner == flight.owner.storageKey) {
-                preferences.lastSyncedAtMillis
-            } else 0L
-            if (!shouldSync(lastSyncedAt, nowMillis(), config.foregroundSyncCooldownMillis, forced)) {
-                return deliverResult(unchanged(), completions)
-            }
-
-            inFlight = flight
-            inFlightForced = forced
-            inFlightCompletions = completions
-            scope.launch { performFetch(flight, stamp) }
+            val observedAt = if (bound && mobileScope != null) elapsedMillis() else 0L
+            val now = if (enabled && flight != null) nowMillis() else 0L
+            val stillBound = bound && isBound()
+            var obsolete: Job? = null
+            val action = synchronized<(() -> Unit)?>(lock) {
+                if (incoming == null) {
+                    // A caller merged while providers ran. Resolve again for the latest owner.
+                    if (queuedFollowUp !== request) return@synchronized null
+                    queuedFollowUp = null
+                }
+                if (closed || !stillBound || (expected != null && expected != flight)) {
+                    return@synchronized { deliverResult(unchanged(), request.completions) }
+                }
+                if (mobileScope != null && observedFlight != flight) {
+                    obsolete = revalidation
+                    revalidation = null
+                    observedFlight = flight
+                    firstSeenAt = observedAt
+                }
+                if (!enabled || flight == null) {
+                    if (mobileScope != null && request.force && expected == null) forceWhenReady = true
+                    return@synchronized { deliverResult(unchanged(), request.completions) }
+                }
+                reserve(request, flight, now)
+            } ?: continue
+            obsolete?.cancel()
+            action()
+            return
         }
     }
 
+    /** Called under lock. Run the returned action outside it, even with an inline dispatcher. */
+    private fun reserve(request: SyncRequest, flight: Flight, now: Long): () -> Unit {
+        val forced = request.force || forceWhenReady
+        forceWhenReady = false
+        val stamp = request.updatesCooldown || (mobileScope != null && forced)
+        val flying = inFlight
+        val pending = queuedFollowUp
+        if (flying != null || pending != null) {
+            val same = if (mobileScope == null) flying?.owner == flight.owner else flying == flight
+            if (same && !forced) {
+                inFlightCompletions = inFlightCompletions + request.completions
+            } else {
+                val forceNext = forced || pending?.force == true || (mobileScope != null && inFlightForced)
+                queuedFollowUp = SyncRequest(
+                    force = forceNext,
+                    updatesCooldown = stamp || pending?.updatesCooldown == true || (mobileScope != null && forceNext),
+                    completions = pending?.completions.orEmpty() + request.completions,
+                )
+            }
+            return {}
+        }
+
+        val lastSyncedAt = if (preferences.lastSyncedOwner == flight.owner.storageKey) {
+            preferences.lastSyncedAtMillis
+        } else 0L
+        if (!shouldSync(lastSyncedAt, now, config.foregroundSyncCooldownMillis, forced)) {
+            return { deliverResult(unchanged(), request.completions) }
+        }
+
+        inFlight = flight
+        inFlightForced = forced
+        inFlightCompletions = request.completions
+        return { scope.launch { performFetch(flight, stamp) } }
+    }
+
     private suspend fun performFetch(flight: Flight, updatesCooldown: Boolean) {
+        val result = try {
+            fetch(flight, updatesCooldown)
+        } catch (e: CancellationException) {
+            // A cancelled probe need not mean the coordinator itself was closed.
+            finish(unchanged())
+            throw e
+        }
+        finish(result)
+    }
+
+    private suspend fun fetch(flight: Flight, updatesCooldown: Boolean): Result<HightouchMessagesChange> {
         var retriesRemaining = 1
         while (isCurrent(flight)) {
             val response = try {
                 client.fetchMessages(flight.owner, flight.token)
             } catch (e: CancellationException) {
-                return finish(unchanged())
+                throw e
             } catch (e: Exception) {
                 if (!isCurrent(flight)) break
                 if (retriesRemaining > 0 && isRetryable(e)) {
@@ -194,13 +224,11 @@ internal class MessagesSyncCoordinator(
                     continue
                 }
                 analytics.reportInternalError(e)
-                finish(Result.failure(e))
-                return
+                return Result.failure(e)
             }
-            finish(handleFetchSuccess(response, flight, updatesCooldown))
-            return
+            return handleFetchSuccess(response, flight, updatesCooldown)
         }
-        finish(unchanged())
+        return unchanged()
     }
 
     /**
@@ -242,18 +270,24 @@ internal class MessagesSyncCoordinator(
                 },
                 suppressing = { suppressedIds(owner, returnedIds) },
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (!isCurrent(flight)) return unchanged()
             analytics.reportInternalError(e)
             return Result.failure(e)
         }
 
-        synchronized(lock) {
-            if (!outcome.applied || !isCurrent(flight)) return unchanged()
-            revalidation?.cancel()
+        if (!outcome.applied || !isCurrent(flight)) return unchanged()
+        val stamp = if (updatesCooldown) nowMillis() else null
+        val obsolete = synchronized(lock) {
+            if (closed || (mobileScope != null && observedFlight != flight)) return unchanged()
+            val previous = revalidation
             revalidation = null
-            if (updatesCooldown) preferences.stampSync(owner, nowMillis())
+            if (stamp != null) preferences.stampSync(owner, stamp)
+            previous
         }
+        obsolete?.cancel()
 
         val change = HightouchMessagesChange(outcome.insertedIds, outcome.updatedIds, outcome.removedIds)
         if (!isCurrent(flight)) return unchanged()
@@ -267,24 +301,33 @@ internal class MessagesSyncCoordinator(
     private suspend fun confirmedEmpty(flight: Flight): Boolean {
         val snapshot = mobileScope?.invoke() ?: return false
         if (snapshot.flight() != flight || !isCurrent(flight)) return false
-        synchronized(lock) {
+        val elapsed = elapsedMillis()
+        val timer = synchronized(lock) {
             if (observedFlight != flight || closed) return false
             // A locally observed age is a conservative lower bound when a stored stamp is unknown.
-            val age = snapshot.fenceAgeMillis?.takeIf { it >= 0L } ?: (elapsedMillis() - firstSeenAt)
+            val age = snapshot.fenceAgeMillis?.takeIf { it >= 0L } ?: (elapsed - firstSeenAt)
             if (age < INDEX_LAG_MILLIS) {
-                if (revalidation == null) {
-                    revalidation = scope.launch {
-                        delay(INDEX_LAG_MILLIS - age)
-                        if (isCurrent(flight)) begin(true, true, emptyList(), expected = flight)
-                    }
-                }
-                return false
+                if (revalidation != null) return false
+                scope.launch(start = CoroutineStart.LAZY) {
+                    delay(INDEX_LAG_MILLIS - age)
+                    if (isCurrent(flight)) begin(SyncRequest(true, true, emptyList()), expected = flight)
+                }.also { revalidation = it }
+            } else null
+        }
+        if (timer != null) {
+            // Also runs on cancellation before start. Never clear a replacement fence's timer.
+            timer.invokeOnCompletion {
+                synchronized(lock) { if (revalidation === timer) revalidation = null }
             }
+            timer.start()
+            return false
         }
         return try {
             confirmFence(checkNotNull(flight.fence)) && isCurrent(flight)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            // A floor, cancellation or failed state read is not evidence of an empty inbox.
+            // A floor or failed state read is not evidence of an empty inbox.
             false
         }
     }
@@ -292,16 +335,18 @@ internal class MessagesSyncCoordinator(
     private fun unchanged() = Result.success(HightouchMessagesChange())
 
     private fun finish(result: Result<HightouchMessagesChange>) {
-        val (completions, followUp) = synchronized(lock) {
+        val (completions, hasFollowUp) = synchronized(lock) {
             val done = inFlightCompletions
             inFlightCompletions = emptyList()
             inFlight = null
-            val next = queuedFollowUp
-            queuedFollowUp = null
-            done to next
+            inFlightForced = false
+            done to (queuedFollowUp != null)
         }
-        deliverResult(result, completions)
-        followUp?.let { begin(it.force, it.updatesCooldown, it.completions) }
+        try {
+            deliverResult(result, completions)
+        } finally {
+            if (hasFollowUp) begin(incoming = null)
+        }
     }
 
     private fun deliverResult(result: Result<HightouchMessagesChange>, completions: List<SyncCompletion>) {
