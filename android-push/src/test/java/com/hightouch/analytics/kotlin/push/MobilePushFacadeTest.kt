@@ -97,7 +97,7 @@ class MobilePushFacadeTest {
         prefs.token = "legacy-token"
         val id = DeviceIdStore(context).getOrCreate()
         val events = mutableListOf<JsonObject>()
-        every { analytics.trackBypassingDataCollection(any(), capture(events), any()) } returns Unit
+        every { analytics.trackBypassingDataCollection(allAny()) } answers { events.add(secondArg()) }
         HightouchPush.initialize(analytics, config)
         assertNull(HightouchPush.cepDeviceId)
         HightouchPush.identify("old")
@@ -156,8 +156,8 @@ class MobilePushFacadeTest {
         assertEquals("cached", PushPreferences(context).token)
         assertFalse(legacyFile.exists())
         assertFalse(root.exists())
-        verify(exactly = 0) { analytics.track(CepEventTracking.PUSH_TOKEN_EVENTS, any<JsonObject>(), any()) }
-        verify(exactly = 0) { analytics.trackBypassingDataCollection(any(), any(), any()) }
+        verify(exactly = 0) { analytics.track(allAny<String>()) }
+        verify(exactly = 0) { analytics.trackBypassingDataCollection(allAny()) }
     }
 
     private fun checkUnavailable(reason: Reason) {
@@ -213,7 +213,7 @@ class MobilePushFacadeTest {
             HightouchPush.identify("user", buildJsonObject { put("key", "value") }, "bad"),
         )
         assertNull(HightouchPush.userId)
-        verify(exactly = 0) { analytics.identify(any<String>(), any<JsonObject>(), any()) }
+        verify(exactly = 0) { analytics.identify(allAny<String>()) }
         verify(exactly = 0) { analytics.reset() }
     }
 

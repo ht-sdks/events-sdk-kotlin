@@ -509,10 +509,28 @@ class MobileAcceptanceTest {
         start()
         assertEquals(Identify.Deferred("credential_storage"), result(identify("B")))
         assertEquals(1, calls.size)
+        assertTrue(result(consent("B")) is Subscription.Loaded)
+        assertNull(calls.last().request.credential)
+        assertTrue(result(consent()) is Subscription.Unavailable)
         installations.unavailable = null
         turn { engine.foreground() }
         assertEquals(1, installations.mints.size)
         assertEquals(Link.Linked("B", true), state.linkState)
+    }
+
+    @Test fun `corrupt unconfirmed blob is replaced only after reserving a new device identity`() = handset {
+        providerToken = null
+        start()
+        assertEquals(Identify.RegistrationRequired, result(identify("A")))
+        val first = record.deviceId
+        files.inject("${env.key}/credential.bin", "corrupt".encodeToByteArray())
+        providerToken = ORIGINAL
+        start()
+        assertNotEquals(first, record.deviceId)
+        assertEquals(2, installations.mints.size)
+        assertEquals(record.deviceId, server.calls(REGISTER).single().deviceId)
+        assertEquals(Link.Linked("A", true), state.linkState)
+        assertTrue(resets.isEmpty())
     }
 
     @Test fun `three launches over a day escalate a persistently inaccessible alias`() = handset {
@@ -544,6 +562,22 @@ class MobileAcceptanceTest {
         turn { rotate() }
         assertNotEquals(first, record.deviceId)
         assertEquals("guest", device.state)
+    }
+
+    @Test fun `key loss and re-enrollment cannot revive a retired session across cuts`() = sweep {
+        start()
+        turn { identify("A") }
+        val old = record.deviceId
+        turn { installations.forgetKey() }
+        start()
+        turn { rotate() }
+        advance(60_000)
+        assertNotEquals(old, record.deviceId)
+        assertEquals(Link.Guest, state.linkState)
+        assertEquals("guest", device.state)
+        assertEquals(ROTATED, device.token)
+        assertEquals(2, server.calls(REGISTER).map { it.deviceId }.distinct().size)
+        assertTrue(resets.size <= 1)
     }
 
     @Test fun `invalidation ignores a pre-retirement fetch and limits automatic re-enrollment`() = handset {
@@ -820,6 +854,23 @@ class MobileAcceptanceTest {
         assertEquals(Deletion.Failed("unsupported_region"), state.deletion)
         assertEquals(state.deletion, deletions.last())
         assertEquals(2, server.calls(WIPE).size)
+    }
+
+    @Test fun `terminal wipe outcomes remain distinct after cuts and relaunch`() {
+        for (missing in listOf(true, false)) sweep {
+            start()
+            turn { identify("A") }
+            if (missing) device.revoked = true
+            else server.reject(WIPE, 400, "unsupported_region", count = 8)
+            turn { wipe() }
+            start()
+            val expected = if (missing) Deletion.NoServerRecord else Deletion.Failed("unsupported_region")
+            assertEquals(expected, state.deletion)
+            assertEquals(Phase.REVOKED, record.phase)
+            assertFalse(collecting)
+            assertEquals(CredentialResult.NotFound, installations.read())
+            assertTrue(server.calls(WIPE).isNotEmpty())
+        }
     }
 
     @Test fun `leaving environment bounds disabled responses before handing off removal`() = handset {

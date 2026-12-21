@@ -170,6 +170,8 @@ class MobileMessagesFacadeTest {
 
     @Test
     fun rebind_doesNotWaitForOldFetchAndCompletesCallersUnchanged() {
+        // Reuse the same database across both bindings, as a production re-initialize does.
+        HightouchMessages.testStoreLocation = null
         val started = Completions()
         val release = Completions()
         val returned = Completions()
@@ -193,6 +195,7 @@ class MobileMessagesFacadeTest {
             release.done()
         }
         assertTrue(returned.await())
+        assertNull(HightouchMessages.message("late"))
         assertEquals(0L, MessagesPreferences(appContext()).lastSyncedAtMillis)
         assertEquals(0, transport.requestCount)
     }

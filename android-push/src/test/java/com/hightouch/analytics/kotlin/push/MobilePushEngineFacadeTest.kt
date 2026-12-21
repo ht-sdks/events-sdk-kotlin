@@ -44,6 +44,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -154,12 +155,10 @@ class MobilePushEngineFacadeTest {
         assertTrue(awaitMain { HightouchPush.linkState == HightouchPushLinkState.Linked("A", true) })
         assertEquals("latest", HightouchPush.fcmToken)
         assertEquals("latest", server.device(HightouchPush.cepDeviceId!!).token)
+        val events = mutableListOf<JsonObject>()
+        every { analytics.track(allAny<String>()) } answers { events.add(secondArg()) }
         CepEventTracking.track(CepEventTracking.ENGAGEMENT_EVENTS)
-        verify {
-            analytics.track(CepEventTracking.ENGAGEMENT_EVENTS, match<JsonObject> {
-                it["device_id"] == kotlinx.serialization.json.JsonPrimitive(HightouchPush.cepDeviceId)
-            }, any())
-        }
+        assertEquals(JsonPrimitive(HightouchPush.cepDeviceId), events.single()["device_id"])
         assertTrue(store.calls.isNotEmpty())
         assertTrue(store.calls.none { it.second === Thread.currentThread() })
         assertTrue(sends.isNotEmpty() && sends.none { it === Thread.currentThread() })
@@ -248,7 +247,7 @@ class MobilePushEngineFacadeTest {
         HightouchPush.identify("B")
         HightouchPush.logout()
         HightouchPush.wipeData()
-        verify(exactly = 0) { analytics.track(CepEventTracking.PUSH_TOKEN_EVENTS, any<JsonObject>(), any()) }
+        verify(exactly = 0) { analytics.track(allAny<String>()) }
     }
 
     @Test
@@ -285,6 +284,8 @@ class MobilePushEngineFacadeTest {
         HightouchPush.identify("B")
         HightouchPush.identify("A")
         assertTrue(awaitMain { events.count { it == HightouchPushJwtError.MISSING } >= 2 })
+        HightouchPush.setJwt("A", jwt("A"))
+        assertTrue(awaitMain { HightouchPush.linkState == HightouchPushLinkState.Linked("A", true) })
         server.reject(Operation.TOKEN, 401, "installation_invalid")
         HightouchPush.register("rotation")
         assertTrue(awaitMain { HightouchPushInstallationResetReason.INVALID_CREDENTIAL in events })

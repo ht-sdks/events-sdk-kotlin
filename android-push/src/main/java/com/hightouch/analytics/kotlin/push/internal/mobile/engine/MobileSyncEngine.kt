@@ -421,7 +421,8 @@ internal class MobileSyncEngine(
                     barrier = Barrier(base.appliedRevision, Kind.RECOVERY, mustProbe = true),
                 ))
             }
-            Resolution.MINT, Resolution.REMINT -> mint(base)
+            Resolution.MINT -> mint(base)
+            Resolution.REMINT -> mint(base, discardLostCredential = true)
             Resolution.CONTINUE_MINT, Resolution.DELETE_AND_CONTINUE_MINT -> mint(base, resume = true)
             Resolution.RETIRED -> installations.delete() && commit(base)
             Resolution.CONFIRM_WIPE -> commit(base) && legacyCleanup() && finishWipe("confirmed")
@@ -436,13 +437,20 @@ internal class MobileSyncEngine(
         return ok
     }
 
-    private fun mint(base: MobileRecord, resume: Boolean = false, collision: Boolean = false): Boolean {
+    private fun mint(
+        base: MobileRecord,
+        resume: Boolean = false,
+        collision: Boolean = false,
+        discardLostCredential: Boolean = false,
+    ): Boolean {
         needsResolution = true
         val mint = if (resume) base else base.replaceInstallation(
             UUID.randomUUID().toString(), UUID.randomUUID().toString(), Phase.MINTING,
         ).copy(observed = base.observed, deletion = null, replaces = base.deviceId.takeIf { collision })
         if (!commit(mint)) return false
-        if ((collision || resume) && !installations.delete()) return false
+        // A lost unconfirmed credential may still have a corrupt blob. Delete it only
+        // after the replacement ID is durable; the Keystore writer is create-only.
+        if ((collision || resume || discardLostCredential) && !installations.delete()) return false
         val value = InstallationCredential.mint(mint.deviceId, mint.generation, clock.now().wall)
         if (!installations.write(value)) return false
         if (!commit(mint.copy(phase = Phase.UNCONFIRMED))) return false
@@ -783,7 +791,7 @@ internal class MobileSyncEngine(
             enabled = enabled, collectionEnabled = collection,
             unavailable = when {
                 view.leaving -> Reason.DELETION_PENDING
-                !view.durable || storageError -> Reason.CREDENTIAL_STORAGE
+                !view.durable || storageError || corrupt -> Reason.CREDENTIAL_STORAGE
                 else -> null
             },
             credentialReady = ready.isCompleted, credentialInaccessible = needsResolution,
@@ -805,7 +813,8 @@ internal class MobileSyncEngine(
         // The coordinator owns this coroutine after handoff. Do not queue another async
         // child between binding the version and dispatch, or apply the lifecycle collection
         // gate to unsubscribe/prepare. Profile requests need no installation credential.
-        if (!synchronizedState && !corrupt && !commit(state.merge())) return@withLock null
+        if (!state.durable || corrupt) return@withLock null
+        if (!synchronizedState && !commit(state.merge())) return@withLock null
         if (!enabled || !beforeSend()) return@withLock null
         val response = try {
             transport.send(request)

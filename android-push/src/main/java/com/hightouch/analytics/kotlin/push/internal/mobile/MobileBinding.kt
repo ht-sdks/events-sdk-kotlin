@@ -96,7 +96,22 @@ internal class MobileBinding private constructor(
         }
         val root = platform.root() ?: return disable(Reason.CREDENTIAL_STORAGE)
         val store = AndroidDurableFiles(root)
-        if (!mobile && store.list("") == ReadResult.Missing) return
+        if (!mobile) {
+            // Do not create a lock file for a never-migrated legacy install. A successful
+            // parent listing proves absence even when stat on a missing path is unavailable.
+            // A failed listing, unlike File.exists() == false, must fail closed.
+            when (store.list("")) {
+                ReadResult.Missing -> return
+                ReadResult.Inaccessible -> {
+                    val parent = requireNotNull(root.parentFile)
+                    if (parent.parentFile?.list()?.contains(parent.name) == false ||
+                        parent.list()?.contains(root.name) == false
+                    ) return
+                    return disable(Reason.CREDENTIAL_STORAGE)
+                }
+                else -> Unit
+            }
+        }
         if (!EngineLock.acquire(root)) return disable(Reason.UNSUPPORTED_PLATFORM)
         files = store
         val result = EnvironmentResolver(store).resolve(environment, analytics.dataCollectionEnabled) {
