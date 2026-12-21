@@ -1,51 +1,71 @@
 package com.hightouch.analytics.kotlin.push.sample.ui
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.Button
-import androidx.compose.material.ButtonDefaults
 import androidx.compose.material.Divider
-import androidx.compose.material.Scaffold
-import androidx.compose.material.Text
-import androidx.compose.material.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.hightouch.analytics.kotlin.push.HightouchPush
 
 @Composable
 fun HomeScreen(
-    onLogout: () -> Unit,
-    onDataWiped: () -> Unit,
+    mobile: Boolean,
+    lastResult: String,
+    onResult: (String) -> Unit,
+    onLogin: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenConsent: () -> Unit,
     onOpenSilentPushLog: () -> Unit,
 ) {
-    Scaffold(topBar = { TopAppBar(title = { Text("Status") }) }) { inner ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(inner)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            StatusPanel(onDataWiped = onDataWiped)
+    val state = rememberStatus(lastResult)
+    val userId = state.userId
+    var jwt by remember(userId) { mutableStateOf("") }
+    var customToken by remember { mutableStateOf("") }
 
-            Divider()
-            Button(
-                onClick = onOpenSilentPushLog,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Silent push log") }
+    SampleScreen("home", "Push QA") {
+        Field("status.lastResult", "Last result", lastResult)
+        Field("status.userId", "User ID", userId ?: "Guest")
+        Field("status.linkState", "Link state", state.linkState)
+        Field("status.dataDeletionStatus", "Data deletion status", state.deletionStatus)
+        Action("home.settings", "Settings", onClick = onOpenSettings)
+        Action("home.login", if (userId == null) "Log in" else "Switch user", onClick = onLogin)
+        Action("home.logout", "Log out") {
+            jwt = ""
+            HightouchPush.logout()
+            onResult("Logout requested")
+        }
+        Action("home.consent", "Subscription consent", onClick = onOpenConsent)
+        if (mobile && userId != null) {
+            Input("home.jwt", "JWT for current user", jwt, secret = true) { jwt = it }
+            Action("home.setJwt", "Set JWT", enabled = jwt.isNotEmpty()) {
+                HightouchPush.setJwt(userId, jwt)
+                jwt = ""
+                onResult("JWT submitted")
+            }
+        }
 
-            Button(
-                onClick = onLogout,
-                colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFD32F2F)),
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Log out", color = Color.White) }
+        Divider()
+        Field("status.fcm", "FCM token", if (state.hasToken) "Available" else "Waiting for FCM")
+        Action("home.refreshSame", "Refresh same", enabled = state.hasToken) {
+            HightouchPush.fcmToken?.let {
+                HightouchPush.register(it)
+                onResult("Token refresh submitted")
+            }
+        }
+        Input("home.customToken", "Custom FCM token", customToken, secret = true) { customToken = it }
+        Action("home.register", "Register custom token", enabled = customToken.isNotBlank()) {
+            HightouchPush.register(customToken)
+            customToken = ""
+            onResult("Registration submitted")
+        }
+        Action("home.silentLog", "Silent push log", onClick = onOpenSilentPushLog)
+        Divider()
+        StatusPanel(state, onResult) {
+            jwt = ""
+            customToken = ""
+            HightouchPush.wipeData()
+            onResult("Wipe requested")
         }
     }
 }

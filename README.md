@@ -24,6 +24,11 @@ dependencies {
 
 `android-push` depends on `android`, which depends on `core`, so you only need one line.
 
+See [Android push](docs/push/README.md) for Firebase setup. The 0.2.0 examples above use
+legacy push registration. The [Mobile API preview](docs/push/mobile.md) (`mobileRegion`,
+JWT verification and topic consent) is **unreleased** and isn't in 0.2.0. Read the
+[one-way migration and release gate](docs/push/migration.md) before testing an upgrade.
+
 ### JitPack
 
 Every release is also available from [JitPack](https://jitpack.io/#ht-sdks/events-sdk-kotlin/)

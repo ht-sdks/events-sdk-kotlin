@@ -1,181 +1,86 @@
 package com.hightouch.analytics.kotlin.push.sample.ui
 
-import android.content.Context
-import android.widget.Toast
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.Button
-import androidx.compose.material.ButtonDefaults
 import androidx.compose.material.Divider
-import androidx.compose.material.MaterialTheme
-import androidx.compose.material.OutlinedButton
-import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.push.HightouchPush
+import com.hightouch.analytics.kotlin.push.mobileDiagnostics
+import com.hightouch.analytics.kotlin.push.mobileHealthCheck
 import kotlinx.coroutines.delay
-import java.io.File
+import kotlinx.coroutines.launch
 
-/**
- * Live SDK status plus the data collection controls. Shown on both the login and home screens so
- * [HightouchPush.wipeData] can be exercised with and without an identified user.
- *
- * @param onDataWiped called after [HightouchPush.wipeData], which logs the user out locally.
- */
+internal data class Status(
+    val userId: String?,
+    val linkState: String,
+    val deletionStatus: String,
+    val dataCollectionEnabled: Boolean,
+    val anonymousId: String,
+    val hasToken: Boolean,
+    val notificationsEnabled: Boolean,
+    val diagnostics: Map<String, String>,
+)
+
+@OptIn(InternalHightouchApi::class)
 @Composable
-fun StatusPanel(onDataWiped: () -> Unit = {}) {
+internal fun rememberStatus(lastResult: String): Status {
     val context = LocalContext.current
-    val deviceId = remember { readDeviceId(context) }
+    fun read() = Status(
+        userId = HightouchPush.userId,
+        linkState = HightouchPush.linkState.toString(),
+        deletionStatus = HightouchPush.dataDeletionStatus.toString(),
+        dataCollectionEnabled = HightouchPush.isDataCollectionEnabled,
+        anonymousId = HightouchPush.anonymousId,
+        hasToken = !HightouchPush.fcmToken.isNullOrEmpty(),
+        notificationsEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled(),
+        diagnostics = HightouchPush.mobileDiagnostics,
+    )
 
-    // Bumped after each button tap so the status refreshes immediately instead of on the next poll.
-    var refreshKey by remember { mutableIntStateOf(0) }
-
-    // Poll the SDK every second so the token field reflects any FCM refresh that lands after
-    // login. Simple and good enough for a sample; a real app could expose a SharedFlow.
-    val state by produceState(initialValue = SnapshotState.read(context), refreshKey) {
+    // Re-read after an action and poll for asynchronous changes (FCM, link, deletion).
+    val initial = remember { read() }
+    return produceState(initial, lastResult) {
         while (true) {
-            value = SnapshotState.read(context)
+            value = read()
             delay(1_000)
         }
-    }
-
-    fun runAndRefresh(message: String, action: () -> Unit) {
-        action()
-        refreshKey++
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        SectionHeader("SDK status")
-        SelectionContainer {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Field(
-                    label = "Data collection enabled",
-                    value = state.dataCollectionEnabled?.toString() ?: "—",
-                    color = when (state.dataCollectionEnabled) {
-                        true -> Color(0xFF2E7D32)
-                        false -> Color(0xFFD32F2F)
-                        null -> Color.Unspecified
-                    },
-                )
-                Field(label = "User id", value = state.userId ?: "—")
-                Field(label = "Anonymous id", value = state.anonymousId ?: "—")
-                Field(label = "Device id", value = deviceId ?: "—", mono = true)
-                Field(
-                    label = "FCM token",
-                    value = state.fcmToken ?: "(waiting for FCM…)",
-                    mono = true,
-                )
-                Field(
-                    label = "Notifications enabled",
-                    value = state.notificationsEnabled.toString(),
-                )
-            }
-        }
-
-        Divider()
-        SectionHeader("Data collection")
-        Text(
-            "Stop pauses collection and keeps the user. Wipe Data also stops collection, asks " +
-                "Hightouch to delete this device's record, and logs out.",
-            style = MaterialTheme.typography.caption,
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Button(
-                onClick = {
-                    runAndRefresh("Data collection stopped") {
-                        HightouchPush.setDataCollectionEnabled(false)
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) { Text("Stop Data Collection", textAlign = TextAlign.Center) }
-            Button(
-                onClick = {
-                    runAndRefresh("Data collection started") {
-                        HightouchPush.setDataCollectionEnabled(true)
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) { Text("Start Data Collection", textAlign = TextAlign.Center) }
-        }
-        OutlinedButton(
-            onClick = {
-                runAndRefresh("Data wiped") { HightouchPush.wipeData() }
-                onDataWiped()
-            },
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD32F2F)),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Wipe Data") }
-    }
+    }.value
 }
 
+@OptIn(InternalHightouchApi::class)
 @Composable
-private fun SectionHeader(text: String) {
-    Text(text, style = MaterialTheme.typography.subtitle1, fontWeight = FontWeight.Medium)
-}
-
-@Composable
-internal fun Field(
-    label: String,
-    value: String,
-    mono: Boolean = false,
-    color: Color = Color.Unspecified,
-) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Text(label, style = MaterialTheme.typography.caption)
-        Text(
-            text = value,
-            style = if (mono) MaterialTheme.typography.body2 else MaterialTheme.typography.body1,
-            color = color,
-            modifier = Modifier.padding(top = 2.dp),
-        )
+internal fun StatusPanel(state: Status, onResult: (String) -> Unit, onWipe: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var gateway by remember { mutableStateOf("Not checked") }
+    Action("status.checkGateway", "Check gateway", enabled = gateway != "Checking…") {
+        gateway = "Checking…"
+        scope.launch {
+            gateway = HightouchPush.mobileHealthCheck()
+            onResult("Gateway: $gateway")
+        }
     }
-}
-
-// HightouchPush has no public device id accessor; this is the file its DeviceIdStore writes.
-private fun readDeviceId(context: Context): String? =
-    runCatching { File(context.noBackupFilesDir, "hightouch_push_device_id").readText().trim() }
-        .getOrNull()
-        ?.takeIf { it.isNotEmpty() }
-
-private data class SnapshotState(
-    val dataCollectionEnabled: Boolean?,
-    val userId: String?,
-    val anonymousId: String?,
-    val fcmToken: String?,
-    val notificationsEnabled: Boolean,
-) {
-    companion object {
-        // areNotificationsEnabled() reflects the real app-level toggle on every API level — and
-        // on Android 13+ it also tracks the POST_NOTIFICATIONS grant — so no version branch is
-        // needed.
-        fun read(context: Context) = SnapshotState(
-            dataCollectionEnabled = runCatching { HightouchPush.isDataCollectionEnabled }.getOrNull(),
-            userId = HightouchPush.userId,
-            anonymousId = runCatching { HightouchPush.anonymousId }.getOrNull(),
-            fcmToken = HightouchPush.fcmToken,
-            notificationsEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled(),
-        )
+    Field("status.gateway", "Gateway /healthz", gateway)
+    Field("status.anonymousId", "Anonymous ID", state.anonymousId)
+    Field("status.notifications", "Notifications enabled", state.notificationsEnabled.toString())
+    Field("status.collection", "Data collection enabled", state.dataCollectionEnabled.toString())
+    Action("status.stop", "Stop data collection") {
+        HightouchPush.setDataCollectionEnabled(false)
+        onResult("Collection stopped")
+    }
+    Action("status.start", "Start data collection") {
+        HightouchPush.setDataCollectionEnabled(true)
+        onResult("Collection started")
+    }
+    Action("status.wipe", "Wipe data", onClick = onWipe)
+    Divider()
+    // The SDK exposes only redacted diagnostics, including installation ID and token suffixes.
+    state.diagnostics.toSortedMap().forEach { (key, value) ->
+        Field("status.diagnostic.$key", key, value)
     }
 }

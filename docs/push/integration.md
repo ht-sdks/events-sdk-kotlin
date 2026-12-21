@@ -1,5 +1,10 @@
 # Integration
 
+Firebase setup, notification display and callback forwarding apply to both registration
+paths. The lifecycle examples here use **legacy registration** (no `mobileRegion`).
+For backends that require `/v1/mobile`, see the [unreleased Mobile API](mobile.md)
+and [migration notes](migration.md). The Mobile APIs aren't in 0.2.0.
+
 ## 1. Add the dependency
 
 ```groovy
@@ -40,7 +45,8 @@ notifications are skipped and a warning is logged.
 
 ## 4. Initialize
 
-Call `initialize` once, as early as possible (typically `Application.onCreate`). Two overloads:
+Call `initialize` once in `Application.onCreate`, choosing one overload. For Mobile,
+use the [region-specific config](mobile.md#configure-the-android-app) with either overload.
 
 ```kotlin
 // (a) The SDK creates and owns an Analytics instance:
@@ -58,10 +64,12 @@ See [Handlers & deep links](handlers-and-deep-links.md) for the `HightouchPushCo
 
 ## 5. Token & user lifecycle
 
+In legacy mode:
+
 | Call | When | Effect |
 |---|---|---|
 | _(automatic)_ | FCM issues/rotates a token | The SDK persists it and fires a `registered` token event |
-| `HightouchPush.identify("user-123")` | User logs in | Associates the token with the user |
+| `HightouchPush.identify("user-123")` | User logs in | Sends a `registered` event with the user ID |
 | `HightouchPush.logout()` | User logs out | Fires a `disabled` token event and resets analytics |
 
 To record user traits, pass them to `identify` (e.g.
@@ -71,6 +79,9 @@ place of `analytics.identify`, which would skip the token re-association.
 Read-only state: `HightouchPush.userId`, `HightouchPush.anonymousId`, `HightouchPush.fcmToken`.
 
 ## 6. Data collection (optional)
+
+The switches are shared. The network effects below describe legacy mode only.
+In Mobile mode, [logout, deletion and unsubscribe can still run with collection off](mobile.md#pause-collection-or-disable-the-sdk).
 
 By default the SDK collects data as soon as it is initialized. If your app asks the user for
 permission first, start with collection off and turn it on when the user agrees:
@@ -88,8 +99,8 @@ HightouchPush.setDataCollectionEnabled(true)   // or false
 - The choice is stored on the device. On later launches it wins over the config default, so
   calling `setDataCollectionEnabled` only when the answer changes is enough. Calling it on every
   launch with the current answer is also fine.
-- While collection is off, no event leaves the device and embedded messages are not fetched.
-  Events tracked before it was turned off still upload.
+- While collection is off, the SDK stops collecting ordinary events and fetching embedded
+  messages. Events queued earlier can still upload, and `wipeData()` can request deletion.
 - `identify`, `logout` and the FCM token are still recorded locally while off. Turning collection
   on registers the token for the current user.
 - Turning collection off does not remove the push registration Hightouch already holds for the
@@ -101,6 +112,8 @@ HightouchPush.setDataCollectionEnabled(true)   // or false
 `HightouchPush.isDataCollectionEnabled` returns the current value.
 
 ### Deleting the device's data
+
+In **legacy mode**:
 
 ```kotlin
 HightouchPush.wipeData()
@@ -117,7 +130,8 @@ device, and logs the user out locally (the same local reset as `logout`).
   next launch if the app is closed first.
 - It does not delete events already delivered to your warehouse.
 - It does not delete in-app messages cached on the device.
-- It does not change the device id.
+- It does not change the legacy device ID. In [Mobile mode](mobile.md#logout-and-deletion),
+  a wipe retires the installation ID and you can observe `dataDeletionStatus`.
 
 ## Notification permission (Android 13+)
 
@@ -133,12 +147,13 @@ if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
 
 ### Reporting the permission to Hightouch
 
-Every `registered` and `disabled` token event carries `os_notification_permission`: `authorized`
+Every legacy `registered` and `disabled` token event carries `os_notification_permission`: `authorized`
 when notifications are enabled for the app, `denied` when they are not. Android cannot tell "never
 asked" from "said no", so a device on Android 13+ that has not answered the prompt yet reports
 `denied`. Hightouch does not send visible pushes to `denied` devices; silent pushes still go out.
 
-When the permission changes, the SDK queues a `registered` event for the next analytics batch.
+When the permission changes, legacy mode queues a `registered` event for the next analytics batch.
+Mobile mode updates the installation's token metadata over HTTPS instead.
 It checks:
 
 - whenever an activity resumes, which includes the moment the permission dialog closes;
@@ -150,14 +165,14 @@ To check as soon as your own permission request returns, call:
 HightouchPush.refreshNotificationPermission()
 ```
 
-This does nothing before `initialize` or before the FCM token is known. It queues an event only
-if the permission changed or the token registration heartbeat is due. It doesn't force an upload.
+This doesn't force an upload. In legacy mode it does nothing before `initialize` or before
+the FCM token is known, and queues an event only if the permission changed or the heartbeat is due.
 
 ## Host-app FirebaseMessagingService
 
 The SDK registers its own `HightouchFirebaseMessagingService` at `android:priority="-1"`, so if
-your app **also** declares a `FirebaseMessagingService`, yours wins. In that case, forward the two
-callbacks to the SDK:
+your app **also** declares a `FirebaseMessagingService`, yours wins. Run it in your main
+process and forward both callbacks, including `onNewToken` with the unchanged FCM token:
 
 ```kotlin
 class MyFirebaseService : FirebaseMessagingService() {

@@ -5,10 +5,20 @@ Kotlin/Android SDK: FCM token registration, notification rendering (image, actio
 channels), tap handling with deep-link/custom-action callbacks, and engagement tracking.
 
 - **Artifact:** `com.hightouch.analytics.kotlin:android-push`
-- **Min SDK:** 21
+- **Min SDK:** 21 for the artifact; 23 for Mobile registration
 - **Transport:** Firebase Cloud Messaging (FCM HTTP v1)
 
+## Choose a registration path
+
+The quick start below shows the legacy 0.2.0 API. Backends that require `/v1/mobile`
+ignore legacy registration and disable events, so these calls alone won't enable delivery
+there. The [Mobile API preview](mobile.md) adds `mobileRegion`, verified links and topic
+consent. It's **unreleased**, and cutover is one-way per installation. See the
+[migration checklist and mixed-row release gate](migration.md) before testing.
+
 ## Quick start
+
+For the legacy registration path:
 
 1. **Add the dependency** and your Firebase config — see [Integration](integration.md).
 2. **Declare a notification icon** in your manifest:
@@ -44,6 +54,8 @@ renders incoming Hightouch pushes.
 | Doc | Covers |
 |---|---|
 | [Integration](integration.md) | Gradle, Firebase, manifest, `initialize`, token lifecycle, permission, host-app FMS interop |
+| [Mobile API preview](mobile.md) | Region, JWTs, Kotlin and Java calls, consent, logout, deletion and inbox sync |
+| [Migration and review notes](migration.md) | Compatibility, upgrade evidence, warehouse changes and release criteria |
 | [Notification channels](notification-channels.md) | The default channel, defining your own, per-message channel selection, importance |
 | [Notification behavior](notification-behavior.md) | Title/body, image, action buttons, sound, delivery priority, replace/tag, grouping |
 | [Handlers & deep links](handlers-and-deep-links.md) | `urlHandler`, `customActionHandler`, allowed schemes, open-app behavior, `customData` |
