@@ -2,7 +2,16 @@ plugins {
     id 'com.android.application'
     id 'kotlin-android'
     id 'org.jetbrains.kotlin.plugin.serialization'
-    id 'com.google.gms.google-services'
+}
+
+// The original demo's Firebase project is registered to a different application ID.
+// Enable messaging only when the developer provides a matching local project.
+def sampleId = 'com.hightouch.analytics.next'
+def services = file('google-services.json')
+if (services.exists() && new groovy.json.JsonSlurper().parse(services).client.any {
+    it.client_info.android_client_info.package_name == sampleId
+}) {
+    apply plugin: 'com.google.gms.google-services'
 }
 
 android {
@@ -11,7 +20,7 @@ android {
 
     defaultConfig {
         multiDexEnabled true
-        applicationId "com.hightouch.analytics.next"
+        applicationId sampleId
         minSdkVersion 33
         targetSdkVersion 33
         versionCode 3
