@@ -13,6 +13,7 @@ import androidx.work.WorkManager
 import androidx.work.impl.OperationImpl
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.hightouch.analytics.kotlin.push.withTestWorkManager
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
@@ -68,9 +69,7 @@ class MobileSafetyWorkerTest {
     }
 
     @Test
-    fun newBarrierWhileWorkerRuns_replaceRearms_reconciliationKeepsBackoff() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
-        val manager = WorkManager.getInstance(context)
+    fun newBarrierWhileWorkerRuns_replaceRearms_reconciliationKeepsBackoff() = withTestWorkManager(context) { manager ->
         fun active() = manager.getWorkInfosForUniqueWork(name).get().single { !it.state.isFinished }.id
         val woke = CountDownLatch(1)
         MobileSafetyWorker.state = { SafetyState(true, true, 0) { woke.countDown() } }

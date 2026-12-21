@@ -64,6 +64,8 @@ dependencies {
     testImplementation 'io.mockk:mockk:1.13.13'
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.1'
     testImplementation 'androidx.work:work-testing:2.7.1'
+    // Expose WorkManager 2.7.1's runtime-only Room dependency to close its test database.
+    testImplementation 'androidx.room:room-runtime:2.2.5'
     testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
     testImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
     androidTestImplementation 'androidx.work:work-testing:2.7.1'
@@ -83,6 +85,12 @@ dependencies {
     // Add Robolectric dependencies.
     testImplementation 'org.robolectric:robolectric:4.14.1'
     testImplementation 'androidx.test:core:1.5.0'
+}
+
+// android-junit5 generates AndroidTest resources but doesn't wire their producer
+// into AGP's lint tasks. Both read them when assembling and linting together.
+tasks.matching { it.name in ['generateDebugAndroidTestLintModel', 'lintAnalyzeDebugAndroidTest'] }.configureEach {
+    dependsOn 'writeFiltersDebugAndroidTest'
 }
 
 apply from: rootProject.file('gradle/codecov.gradle')
