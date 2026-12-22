@@ -133,8 +133,10 @@ that user. The SDK stops waiting at its deadline but doesn't cancel your app's
 request. Use a shorter deadline and a client that cancels the underlying HTTP call
 when its coroutine is cancelled. Don't log tokens, response bodies or parse errors.
 
-The SDK can ask initially, near expiry or after rejection. Supply a new
-token after rejection. Allow for a single refresh and retry, and handle repeated
+The SDK can ask initially, near expiry or after rejection. Concurrent
+requests for the signed-in user share a pending refresh when they use the same
+expiring cached JWT. Supply a new token after rejection. Allow for a single
+refresh and retry, and handle repeated
 notifications. `onAuthenticationFailed` distinguishes `REJECTED` from
 `ACCEPTED_WITH_WARNING` for the specific link, subscription read or update; a warning
 isn't a reason to repeat a completed write.

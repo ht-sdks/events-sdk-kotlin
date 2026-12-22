@@ -10,7 +10,10 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.api.jsonObjectOrNull
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
@@ -29,8 +32,11 @@ internal class JwtCache(
     private val handler: () -> HightouchPushAuthHandler?,
     private val report: (String) -> Unit,
 ) {
+    private class ExpiryRefresh(val token: String, val work: Deferred<Unit>)
+
     private class Slot(val owner: SessionKey? = null) {
         val token = AtomicReference<String?>()
+        var refresh: ExpiryRefresh? = null // Guarded by this slot.
     }
 
     @Volatile private var session: Slot? = null
@@ -87,9 +93,40 @@ internal class JwtCache(
             val token = entry.token.get()
             return when {
                 token == null -> if (askIfMissing) request(Reason.Initial, null) else null
-                expiring(token) -> request(Reason.Expiring, token)
+                expiring(token) -> refreshExpiring(token)
                 else -> token
             }
+        }
+
+        private suspend fun refreshExpiring(token: String): String? {
+            if (entry.owner == null) return request(Reason.Expiring, token)
+
+            // Match the exact cached token, as in request's compareAndSet. An older caller
+            // must never replace a refresh already in progress for a newer token.
+            val work = synchronized(entry) {
+                val pending = entry.refresh
+                when {
+                    entry.token.get() !== token -> null
+                    pending != null && pending.token === token -> pending.work
+                    else -> startExpiryRefresh(token)
+                }
+            }
+            work?.await()
+            return if (current()) entry.token.get() else null
+        }
+
+        // Share the engine's lifetime, not the first caller's. Start outside the slot lock.
+        private fun startExpiryRefresh(token: String): Deferred<Unit> {
+            val work = scope.async(start = CoroutineStart.LAZY) {
+                if (current() && entry.token.get() === token) request(Reason.Expiring, token)
+            }
+            entry.refresh = ExpiryRefresh(token, work)
+            work.invokeOnCompletion {
+                synchronized(entry) {
+                    if (entry.refresh?.work === work) entry.refresh = null
+                }
+            }
+            return work
         }
 
         override suspend fun refresh(error: JwtError, rejected: String?): String? {
