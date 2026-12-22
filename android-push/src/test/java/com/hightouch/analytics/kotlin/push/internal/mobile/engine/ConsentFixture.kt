@@ -4,14 +4,13 @@ import com.hightouch.analytics.kotlin.push.HightouchPushAuthFailure
 import com.hightouch.analytics.kotlin.push.HightouchPushAuthHandler
 import com.hightouch.analytics.kotlin.push.HightouchPushJwtCallback
 import com.hightouch.analytics.kotlin.push.HightouchPushJwtRequestReason
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobileClock
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
-import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileRequest
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileResponse
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.flag
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.jsonObjectOrNull
+import com.hightouch.analytics.kotlin.push.internal.mobile.api.text
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.sync.Mutex
@@ -25,8 +24,7 @@ internal class ConsentFixture(scope: CoroutineScope) : ConsentHost, HightouchPus
         engineGeneration = 1, identityEpoch = 2, installationGeneration = "gen",
         credential = credential, guestLinkVersion = 8_000_000_001L,
     )
-    var now = Stamp(100_000, 1_000, 1)
-    val clock = MobileClock { now }
+    var now = 100_000L
     var handler: HightouchPushAuthHandler? = this
     val reports = mutableListOf<String>()
     val failures = mutableListOf<HightouchPushAuthFailure>()
@@ -37,8 +35,8 @@ internal class ConsentFixture(scope: CoroutineScope) : ConsentHost, HightouchPus
     val callbacks = mutableListOf<HightouchPushJwtCallback>()
     var answer: (HightouchPushJwtCallback) -> Unit = { it.onJwt(null) }
     var post: (() -> Unit) -> Unit = { it() }
-    val cache = JwtCache(this, clock, scope, { post(it) }, { handler }, reports::add)
-    val consent = ConsentCoordinator(this, scope, cache, clock)
+    val cache = JwtCache(this, { now }, scope, { post(it) }, { handler }, reports::add)
+    val consent = ConsentCoordinator(this, scope, cache)
     val slot = Mutex()
     var atSlot: suspend () -> Unit = {}
     var onWait: suspend (Boolean) -> Unit = {}
@@ -61,13 +59,14 @@ internal class ConsentFixture(scope: CoroutineScope) : ConsentHost, HightouchPus
         }
 
     fun success(request: MobileRequest): MobileResponse {
-        val prepare = request.body?.jsonObjectOrNull()?.flag("intentOnly") == true
+        val body = requireNotNull(request.body?.jsonObjectOrNull())
+        val prepare = body.flag("intentOnly") == true
         val outcome = if (prepare) "accepted" else "applied"
+        val status = body.text("consentStatus") ?: "subscribed"
         val fields = when {
             prepare -> ""
-            request.operation == Operation.GUEST_READ || request.operation == Operation.GUEST_UPDATE ->
-                ""","topicId":"$topic","consentStatus":"unsubscribed","source":"default","guestPaused":true"""
-            else -> ""","topicId":"$topic","consentStatus":"subscribed","source":"explicit""""
+            request.operation == Operation.GUEST_READ -> ""","topicId":"$topic","consentStatus":"unsubscribed","source":"default""""
+            else -> ""","topicId":"$topic","consentStatus":"$status","source":"explicit""""
         }
         return MobileResponse.decode(
             request, 200,

@@ -2,33 +2,28 @@ package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobileClock
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
-import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
-import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
-import okio.Buffer
 import okio.BufferedSink
 import java.io.IOException
 import java.nio.charset.CharacterCodingException
 import java.util.concurrent.TimeUnit.SECONDS
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** Separate from both analytics and inbox: no host request factory, cookies, cache or logging. */
 internal class MobileApiClient(
     private val testClient: OkHttpClient? = null,
-    private val clock: MobileClock = MobileClock { Stamp(System.currentTimeMillis(), 0L, null) },
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : MobileTransport {
     private val client: OkHttpClient get() = testClient ?: sharedClient()
 
@@ -36,13 +31,11 @@ internal class MobileApiClient(
         val wire = try {
             request.toWireRequest()
         } catch (_: IllegalArgumentException) {
-            // Reject invalid journal input locally. Never include the exception (it may contain a header).
+            // Never include the exception (it may contain a header).
             return MobileResponse(400, "invalid_request")
         }
         return execute(wire, { MobileResponse(0) }) { response ->
-            val body = response.readLimited()
-            val retryAfter = wire.tag(Exchange::class.java)?.retryAfter ?: response.header("Retry-After")
-            MobileResponse.decode(request, response.code, body, retryAfter, clock.now().wall)
+            MobileResponse.decode(request, response.code, response.readLimited(), response.header("Retry-After"), clock())
         }
     }
 
@@ -82,7 +75,6 @@ internal class MobileApiClient(
         .url(url)
         .header("User-Agent", "events-sdk-kotlin/${Analytics.version()}")
         .header("Accept", "application/json")
-        .tag(Exchange::class.java, Exchange())
 
     private fun MobileRequest.toWireRequest(): Request {
         val appId = environment.appId.lowercase()
@@ -115,10 +107,11 @@ internal class MobileApiClient(
             // OkHttp's no-argument delete() adds an empty body.
             return builder.method("DELETE", null).build()
         }
-        val frozen = requireNotNull(body)
-        val fields = MobileBodies.parse(operation, frozen)
+        val fields = MobileBodies.parse(operation, requireNotNull(body))
         if (!operation.profile) require(fields.text("deviceId") == credential?.deviceId)
-        return builder.method(operation.method, FrozenJson(frozen.toByteArray())).build()
+        // All other writes carry idempotency keys. A lost consent reply must stay indeterminate.
+        val oneShot = operation == Operation.GUEST_UPDATE || operation == Operation.PROFILE_UPDATE
+        return builder.method(operation.method, JsonBody(body.toByteArray(), oneShot)).build()
     }
 
     companion object {
@@ -128,7 +121,7 @@ internal class MobileApiClient(
         private fun sharedClient(): OkHttpClient = shared ?: buildClient(OkHttpClient.Builder()).also { shared = it }
 
         internal fun buildClient(builder: OkHttpClient.Builder): OkHttpClient = builder
-            .retryOnConnectionFailure(false)
+            .retryOnConnectionFailure(true)
             .followRedirects(false)
             .followSslRedirects(false)
             .connectionPool(ConnectionPool(5, 15, SECONDS))
@@ -136,7 +129,15 @@ internal class MobileApiClient(
             .readTimeout(20, SECONDS)
             .writeTimeout(20, SECONDS)
             .callTimeout(30, SECONDS)
-            .addNetworkInterceptor(ExchangeGuard)
+            .addNetworkInterceptor { chain ->
+                // OkHttp 4 parses numeric Retry-After as an Int before returning these responses.
+                val response = chain.proceed(chain.request())
+                val delay = response.header("Retry-After")
+                if ((response.code == 503 || response.code == 408) && delay != null &&
+                    delay.length >= 10 && delay.all { it in '0'..'9' }
+                ) response.newBuilder().header("Retry-After", parseRetryAfter(delay).toString()).build()
+                else response
+            }
             .build()
 
         @Synchronized
@@ -151,34 +152,12 @@ internal class MobileApiClient(
     }
 }
 
-private class FrozenJson(private val bytes: ByteArray) : RequestBody() {
+private class JsonBody(private val bytes: ByteArray, private val oneShot: Boolean) : RequestBody() {
     override fun contentType() = "application/json".toMediaType()
     override fun contentLength(): Long = bytes.size.toLong()
-    override fun isOneShot() = true
+    override fun isOneShot() = oneShot
     override fun writeTo(sink: BufferedSink) {
         sink.write(bytes)
-    }
-}
-
-// Follow-ups copy the request tag, so guard every exchange for this call.
-private class Exchange {
-    val started = AtomicBoolean()
-    @Volatile var retryAfter: String? = null
-}
-
-private object ExchangeGuard : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val exchange = request.tag(Exchange::class.java) ?: throw IOException("Missing exchange tag")
-        if (exchange.started.getAndSet(true)) throw IOException("Refused repeat Mobile API exchange")
-        val response = chain.proceed(request)
-        // Keep 503 Retry-After for our decoder only. OkHttp can replay a bodyless DELETE
-        // on zero even with retries off, or throw on a delay that overflows an Int.
-        if (response.code == 503) {
-            exchange.retryAfter = response.header("Retry-After") ?: return response
-            return response.newBuilder().removeHeader("Retry-After").build()
-        }
-        return response
     }
 }
 
@@ -186,15 +165,10 @@ private const val MAX_RESPONSE_BYTES = 64 * 1024L
 
 private fun Response.readLimited(): String {
     val source = body?.source() ?: return ""
-    val buffer = Buffer()
-    while (buffer.size <= MAX_RESPONSE_BYTES) {
-        if (source.read(buffer, MAX_RESPONSE_BYTES + 1 - buffer.size) == -1L) {
-            return try {
-                buffer.readByteArray().decodeToString(throwOnInvalidSequence = true)
-            } catch (_: CharacterCodingException) {
-                "" // Malformed text is undecodable, but the status can still be definitive (e.g. 429).
-            }
-        }
+    if (source.request(MAX_RESPONSE_BYTES + 1)) throw IOException("Mobile API response too large")
+    return try {
+        source.readByteArray().decodeToString(throwOnInvalidSequence = true)
+    } catch (_: CharacterCodingException) {
+        "" // Malformed text is undecodable, but the status can still be definitive (e.g. 429).
     }
-    throw IOException("Mobile API response too large")
 }

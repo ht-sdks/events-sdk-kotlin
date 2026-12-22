@@ -7,12 +7,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal sealed class DeviceIdOverride {
-    object FromBinding : DeviceIdOverride()
-    class Explicit(val id: String) : DeviceIdOverride()
-    object Omit : DeviceIdOverride()
-}
-
 /** Capture the pipeline and both identifiers together, even across a concurrent reinitialization. */
 internal class CepRoute(val analytics: Analytics, val appId: String, val deviceId: () -> String?)
 
@@ -82,7 +76,7 @@ internal object CepEventTracking {
     ): JsonObject = buildJsonObject {
         // for-loop iteration (not Map.forEach) to avoid the API-24 java.util.Map.forEach binding;
         // the minSdk is 21.
-        // A missing ID is authoritative too: Omit must not pick one up from the payload.
+        // A missing ID is authoritative too: never pick one up from the payload.
         messageContext?.let { for ((k, v) in it) if (k != "device_id") put(k, v) }
         for ((k, v) in properties) if (k != "device_id") put(k, v)
         for ((k, v) in baseProperties(channel, appId, deviceId)) put(k, v)
@@ -100,26 +94,13 @@ internal object CepEventTracking {
         enrichment: EnrichmentClosure? = null,
         channel: Channel = Channel.PUSH,
         bypassDataCollection: Boolean = false,
-        analytics: Analytics? = null,
-        appId: String? = null,
-        deviceId: DeviceIdOverride = DeviceIdOverride.FromBinding,
     ) {
-        // An explicitly routed cleanup must not consult a newer global binding.
-        val route = if (analytics == null || appId == null || deviceId === DeviceIdOverride.FromBinding) {
-            HightouchPush.cepRoute ?: return
-        } else null
-        val target = analytics ?: route?.analytics ?: return
-        val applicationId = appId ?: route?.appId ?: return
-        val id = when (deviceId) {
-            DeviceIdOverride.FromBinding -> route?.deviceId?.invoke()
-            is DeviceIdOverride.Explicit -> deviceId.id
-            DeviceIdOverride.Omit -> null
-        }
-        val merged = mergedProperties(properties, messageContext, channel, applicationId, id)
+        val route = HightouchPush.cepRoute ?: return
+        val merged = mergedProperties(properties, messageContext, channel, route.appId, route.deviceId())
         if (bypassDataCollection) {
-            target.trackBypassingDataCollection(name, merged, enrichment)
+            route.analytics.trackBypassingDataCollection(name, merged, enrichment)
         } else {
-            target.track(name, merged, enrichment)
+            route.analytics.track(name, merged, enrichment)
         }
     }
 

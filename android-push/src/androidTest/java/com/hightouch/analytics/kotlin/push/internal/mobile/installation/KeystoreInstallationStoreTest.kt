@@ -30,7 +30,7 @@ class KeystoreInstallationStoreTest {
     private val alias = "hightouch.push.mobile.$key"
     private val path = "$key/credential.bin"
     private val credential = InstallationCredential.mint(UUID.randomUUID().toString(), "generation", 42)
-    private val root = File(InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir, "test-$key")
+    private val root = File(InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir.canonicalFile, "test-$key")
     private val files = AndroidDurableFiles(root)
     private val store = KeystoreInstallationStore(files, key) { true }
     private val other = KeystoreInstallationStore(files, otherKey) { true }
@@ -65,6 +65,7 @@ class KeystoreInstallationStoreTest {
             assertFalse(text.contains(credential.deviceId))
         }
         val restarted = KeystoreInstallationStore(files, key) { true }
+        assertFalse(restarted.write(InstallationCredential.mint(UUID.randomUUID().toString(), "new", 43)))
         assertTrue((restarted.read() as CredentialResult.Found).credential.matches(credential))
         assertTrue(restarted.delete())
         assertEquals(ReadResult.Missing, files.read(path))
@@ -83,11 +84,7 @@ class KeystoreInstallationStoreTest {
     @Test
     fun missingKeyNeedsReliableNegativeLookup() {
         keys().deleteEntry(alias)
-        val expected = if (Build.VERSION.SDK_INT >= 31) {
-            CredentialResult.Lost(LostReason.KEY_ABSENT)
-        } else {
-            CredentialResult.Inaccessible(InaccessibleReason.KEY_LOOKUP_NEGATIVE)
-        }
+        val expected = if (Build.VERSION.SDK_INT >= 31) CredentialResult.Lost else CredentialResult.Inaccessible
         assertEquals(expected, store.read())
         assertTrue(files.read(path) is ReadResult.Ok)
     }
@@ -96,14 +93,14 @@ class KeystoreInstallationStoreTest {
     fun tamperAndEnvironmentSubstitutionAreRejected() {
         assertTrue(other.write(credential))
         val bytes = blob()
-        assertTrue(files.replace("$otherKey/credential.bin", bytes) != WriteResult.Failed)
-        assertEquals(CredentialResult.Lost(LostReason.AUTH_TAG), other.read())
+        assertEquals(WriteResult.Written, files.replace("$otherKey/credential.bin", bytes))
+        assertEquals(CredentialResult.Lost, other.read())
         bytes[14] = (bytes[14].toInt() xor 1).toByte()
-        assertTrue(files.replace(path, bytes) != WriteResult.Failed)
-        assertEquals(CredentialResult.Lost(LostReason.AUTH_TAG), store.read())
+        assertEquals(WriteResult.Written, files.replace(path, bytes))
+        assertEquals(CredentialResult.Lost, store.read())
         bytes[1] = 11
-        assertTrue(files.replace(path, bytes) != WriteResult.Failed)
-        assertEquals(CredentialResult.Lost(LostReason.BLOB_CORRUPT), store.read())
+        assertEquals(WriteResult.Written, files.replace(path, bytes))
+        assertEquals(CredentialResult.Lost, store.read())
     }
 
     @Test

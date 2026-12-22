@@ -17,10 +17,7 @@ import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus.SUBSCRIBED
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobileIndexStore
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
+import com.hightouch.analytics.kotlin.push.internal.mobile.resetMobileTestStorage
 import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -47,6 +44,7 @@ class MobileStrictModeTest {
     @Test
     fun mainThreadSurfaceHasNoSdkViolations() {
         val context = instrumentation.targetContext
+        resetMobileTestStorage(context)
         val analytics = Analytics("strict", context) {
             autoAddSegmentDestination = false
             dataCollectionEnabledByDefault = false
@@ -80,11 +78,7 @@ class MobileStrictModeTest {
                         if (Build.VERSION.SDK_INT >= 23) HightouchPush.register("first-launch")
                     }
                     if (Build.VERSION.SDK_INT >= 23) {
-                        val root = requireNotNull(MobilePlatform(context).root())
-                        val index = MobileIndexStore(AndroidDurableFiles(root)).read() as ReadResult.Ok
-                        assertTrue(index.value.bootstrapped)
                         withContext(Dispatchers.Main) {
-                            // A fresh preferences wrapper, but no first-bootstrap evidence read.
                             HightouchPush.initialize(analytics, config)
                             assertEquals("first-launch", HightouchPush.fcmToken)
                             HightouchPush.register("second-launch")
@@ -100,8 +94,8 @@ class MobileStrictModeTest {
         } finally {
             instrumentation.runOnMainSync {
                 StrictMode.setThreadPolicy(old)
-                HightouchPush.resetForTesting()
             }
+            HightouchPush.resetForTesting()
             analytics.shutdown()
         }
         if (Build.VERSION.SDK_INT < 28) {

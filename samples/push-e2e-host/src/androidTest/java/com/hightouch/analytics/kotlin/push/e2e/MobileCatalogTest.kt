@@ -1,6 +1,5 @@
 package com.hightouch.analytics.kotlin.push.e2e
 
-import android.content.Context
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hightouch.analytics.kotlin.android.Analytics
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
@@ -13,7 +12,6 @@ import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
@@ -84,14 +82,6 @@ class MobileCatalogTest {
     }
 
     private fun initialize(c: JSONObject) {
-        // Only emulate the old APK's on-disk inputs, never read or write Mobile credentials.
-        if (c.has("legacyId")) {
-            File(context.noBackupFilesDir, "hightouch_push_device_id").writeText(c.getString("legacyId"))
-        }
-        if (c.has("legacyToken")) {
-            check(context.getSharedPreferences("hightouch_push_prefs", Context.MODE_PRIVATE)
-                .edit().putString("fcm_token", c.getString("legacyToken")).commit())
-        }
         val config = HightouchPushConfig.Builder(c.getString("appId"), HightouchMobileRegion.AWS_US_EAST_1)
             .setMobileBaseUrlOverride(c.getString("baseUrl"))
             .setAuthHandler(auth)
@@ -101,6 +91,7 @@ class MobileCatalogTest {
                 apiHost = "localhost:7777/v1"
                 flushAt = 1
             }
+            analytics.enabled = c.optBoolean("enabled", true)
             HightouchPush.initialize(analytics, config)
             if (c.optBoolean("cancel")) HightouchPush.logout()
         }
@@ -123,7 +114,7 @@ class MobileCatalogTest {
             val saved = subscription?.version ?: (value as? Consent.Prepared)?.version
             if (saved != null) versions[c.optString("save", "current")] = saved
             subscription?.let {
-                result.put("status", it.status.name).put("source", it.source.name).put("paused", it.guestPaused)
+                result.put("status", it.status.name).put("source", it.source.name)
             }
             when (value) {
                 is Consent.AuthenticationFailed -> result.put("code", value.error.code)
@@ -131,6 +122,7 @@ class MobileCatalogTest {
                 is Consent.SavedUnverified -> result.put("warning", value.warning?.code)
                 is Consent.NeedsVersion -> result.put("reason", value.reason.name)
                 is Consent.Deferred -> result.put("reason", value.reason)
+                is Consent.Unavailable -> result.put("reason", value.reason.name)
                 else -> Unit
             }
         }
@@ -138,8 +130,10 @@ class MobileCatalogTest {
         when (c.getString("op")) {
             "init" -> {
                 initialize(c)
-                result.put("health", HightouchPush.mobileHealthCheck())
+                if (analytics.enabled) result.put("health", HightouchPush.mobileHealthCheck())
             }
+            "enabled" -> analytics.enabled = c.getBoolean("value")
+            "collection" -> HightouchPush.setDataCollectionEnabled(c.getBoolean("value"))
             "register" -> HightouchPush.register(c.getString("token"))
             "permission" -> HightouchPush.refreshNotificationPermission()
             "signIn" -> HightouchPush.identify(user)
@@ -149,8 +143,10 @@ class MobileCatalogTest {
                 result.put("result", value.javaClass.simpleName)
                 when (value) {
                     is Identify.Linked -> result.put("verified", value.verified).put("warning", value.warning?.code)
+                    Identify.ReusedLink -> Unit // Only linkVerified below describes the existing link.
                     is Identify.AuthenticationFailed -> result.put("code", value.error.code)
                     is Identify.Deferred -> result.put("reason", value.reason)
+                    is Identify.Unavailable -> result.put("reason", value.reason.name)
                     else -> Unit
                 }
             }
@@ -159,6 +155,8 @@ class MobileCatalogTest {
             "wipe" -> HightouchPush.wipeData()
             "guestRead" -> consent(HightouchPush.getGuestSubscription(topic))
             "guestWrite" -> consent(HightouchPush.updateGuestSubscription(topic, choice(), version))
+            "importVersion" -> versions[c.optString("save", "current")] =
+                HightouchPushConsentVersion.fromExternal(c.getString("consentVersion"))
             "read" -> consent(HightouchPush.getSubscription(user, topic, jwt))
             "prepare" -> consent(HightouchPush.prepareSubscriptionUpdate(user, topic, jwt))
             "write" -> consent(HightouchPush.updateSubscription(user, topic, choice(), version, jwt))
@@ -174,6 +172,8 @@ class MobileCatalogTest {
         result.put("state", state.javaClass.simpleName)
         result.put("linkVerified", (state as? HightouchPushLinkState.Linked)?.verified)
         result.put("user", HightouchPush.userId)
+        result.put("enabled", analytics.enabled)
+        result.put("collection", HightouchPush.isDataCollectionEnabled)
         result.put("deletion", HightouchPush.dataDeletionStatus.javaClass.simpleName)
         result.put("requested", requested.get()).put("failure", failure.get())
         result.put("diagnostics", JSONObject(HightouchPush.mobileDiagnostics))

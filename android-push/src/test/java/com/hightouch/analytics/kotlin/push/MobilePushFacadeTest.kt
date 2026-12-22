@@ -8,6 +8,8 @@ import android.os.Looper
 import android.os.Process
 import android.os.UserManager
 import android.util.Log
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.test.core.app.ApplicationProvider
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.emptyJsonObject
@@ -26,9 +28,7 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -94,35 +94,39 @@ class MobilePushFacadeTest {
 
     @Test
     @Config(sdk = [22])
-    fun `old Android can delete only a proven legacy row and capture its outgoing user`() {
+    fun `mobile on old Android never adopts or deletes a legacy installation`() {
         val prefs = PushPreferences(context)
         prefs.token = "legacy-token"
         val id = DeviceIdStore(context).getOrCreate()
-        val events = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
-        val caller = Thread.currentThread()
-        every { analytics.trackBypassingDataCollection(allAny()) } answers {
-            assertFalse(Thread.currentThread() === caller)
-            events.add(secondArg())
-        }
+        every { analytics.userId() } returns "legacy-user"
         HightouchPush.initialize(analytics, config)
+        assertNull(HightouchPush.userId)
         assertNull(HightouchPush.cepDeviceId)
-        HightouchPush.identify("old")
+        HightouchPush.identify("new")
         HightouchPush.register("ignored")
         HightouchPush.wipeData()
-        verify(timeout = 5000) { analytics.flush() }
-        val deleted = events.single()
-        assertEquals("deleted", deleted["provider_event_type"]?.jsonPrimitive?.content)
-        assertEquals(APP_ID, deleted["app_id"]?.jsonPrimitive?.content)
-        assertEquals(id, deleted["device_id"]?.jsonPrimitive?.content)
-        assertEquals("legacy-token", deleted["token"]?.jsonPrimitive?.content)
-        assertEquals("old", deleted["userId"]?.jsonPrimitive?.content)
-        legacyFile.delete()
-        HightouchPush.wipeData()
-        // Wait for the serial engine dispatcher to finish checking the missing file.
-        runBlocking { HightouchPush.mobileBinding!!.withLegacyWipeEvidence { error("Unexpected ID") }!!.join() }
-        assertEquals(1, events.size)
-        assertFalse(legacyFile.exists())
+        assertNull(HightouchPush.userId)
+        verify(exactly = 0) { analytics.trackBypassingDataCollection(allAny()) }
+        assertEquals(id, legacyFile.readText())
+        assertEquals("legacy-token", prefs.token)
         assertFalse(root.exists())
+    }
+
+    @Test
+    fun `reset off the main thread removes the foreground observer on main`() {
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+        val lifecycle = ProcessLifecycleOwner.get().lifecycle as LifecycleRegistry
+        val initial = lifecycle.observerCount
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder(APP_ID).build())
+        main.idle()
+        assertEquals(initial + 1, lifecycle.observerCount)
+
+        val reset = FutureTask { HightouchPush.resetForTesting() }
+        Thread(reset).start()
+        reset.get(3, TimeUnit.SECONDS)
+        main.idle()
+        assertEquals(initial, lifecycle.observerCount)
     }
 
     @Test

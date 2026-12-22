@@ -3,12 +3,18 @@ package com.hightouch.analytics.kotlin.push.internal.mobile
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 import android.os.StrictMode
 import androidx.core.os.UserManagerCompat
+import com.hightouch.analytics.kotlin.core.Analytics
+import com.hightouch.analytics.kotlin.push.internal.OsNotificationPermission
 import java.io.File
+import java.util.Locale
+import java.util.TimeZone
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 internal class MobilePlatform(private val context: Context) {
     fun isMainProcess(): Boolean = try {
@@ -52,7 +58,7 @@ internal class MobilePlatform(private val context: Context) {
         false
     }
 
-    /** No Mobile directory creation here: legacy initialization must be able to observe absence. */
+    /** Resolve the credential-protected storage location without creating it. */
     fun root(): File? {
         if (Build.VERSION.SDK_INT < 23 || !isMainProcess() || !unlocked()) return null
         return try {
@@ -64,17 +70,47 @@ internal class MobilePlatform(private val context: Context) {
             null
         }
     }
+}
 
-    fun freshInstall(): Boolean = try {
-        val info = if (Build.VERSION.SDK_INT >= 33) {
-            context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            context.packageManager.getPackageInfo(context.packageName, 0)
+internal object DeviceMetadata {
+    private val zone = Regex("""UTC|[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)+""")
+
+    fun current(context: Context): JsonObject = build(
+        osVersion = Build.VERSION.RELEASE,
+        deviceModel = Build.MODEL,
+        locale = Locale.getDefault().toLanguageTag(),
+        timezone = TimeZone.getDefault().id,
+        sdkVersion = Analytics.version(),
+        permission = try {
+            OsNotificationPermission.read(context).wireValue
+        } catch (_: RuntimeException) {
+            // An unavailable notification service is not a denial.
+            null
+        },
+    )
+
+    /** The compact text of this object is also the input to the metadata fingerprint. */
+    fun build(
+        osVersion: String?,
+        deviceModel: String?,
+        locale: String?,
+        timezone: String?,
+        sdkVersion: String?,
+        permission: String?,
+    ): JsonObject = buildJsonObject {
+        val fields = sortedMapOf(
+            "os" to "Android",
+            "osVersion" to osVersion,
+            "deviceModel" to deviceModel,
+            "locale" to locale,
+            "timezone" to timezone,
+            "sdkVersion" to sdkVersion,
+            "osNotificationPermission" to permission,
+        )
+        for ((name, value) in fields) {
+            if (value == null || !MobileValidation.metadata(value)) continue
+            if (name == "timezone" && !zone.matches(value)) continue
+            put(name, value)
         }
-        info.firstInstallTime == info.lastUpdateTime
-    } catch (_: Exception) {
-        // A failed lookup must not let a potentially restored token bypass the restore guard.
-        true
     }
 }

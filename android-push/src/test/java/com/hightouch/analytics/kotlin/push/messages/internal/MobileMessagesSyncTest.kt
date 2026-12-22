@@ -9,12 +9,7 @@ import com.hightouch.analytics.kotlin.push.messages.HightouchMessagesChange
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessagesConfig
 import com.hightouch.analytics.kotlin.push.messages.messagesAnalytics
 import io.mockk.every
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.After
@@ -34,10 +29,9 @@ class MobileMessagesSyncTest {
     private val transport = FakeTransport()
     private val changes = mutableListOf<HightouchMessagesChange>()
     private val results = mutableListOf<HightouchMessagesChange>()
-    private val probes = mutableListOf<String>()
-    private var probe: suspend () -> Boolean = { true }
     private var onFetch: () -> Unit = {}
-    private var view = MobileInboxScope("alice", "observed", "fence", 30_000)
+    private var post: (() -> Unit) -> Unit = { it() }
+    private var view = MobileInboxScope("alice", "observed", "fence")
     private lateinit var store: MessageStore
     private lateinit var prefs: MessagesPreferences
     private lateinit var analytics: Analytics
@@ -63,14 +57,9 @@ class MobileMessagesSyncTest {
             },
             onChange = { changes.add(it) },
             dispatcher = StandardTestDispatcher(scheduler),
-            callbackPoster = { it() },
+            callbackPoster = { post(it) },
             nowMillis = { T0 + scheduler.currentTime },
-            elapsedMillis = { scheduler.currentTime },
             mobileScope = { view },
-            confirmFence = {
-                probes.add(it)
-                probe()
-            },
         )
     }
 
@@ -119,12 +108,12 @@ class MobileMessagesSyncTest {
                 onFetch = {}
                 coordinator.sync(false) { results.add(it.getOrThrow()) } // Same flight.
                 view = next
-                coordinator.sync(false) { results.add(it.getOrThrow()) } // Queued; inherits force.
+                coordinator.sync(false) { results.add(it.getOrThrow()) } // Queued for the new identity.
             }
             transport.enqueueIds("stale")
             transport.enqueueIds("fresh")
             sync()
-            assertEquals(next.deviceToken, transport.requests.last().headers["x-hightouch-device-token"])
+            assertEquals(next.token, transport.requests.last().headers["x-hightouch-device-token"])
             assertEquals(next.userId, transport.requests.last().headers["x-hightouch-user-id"])
         }
         assertEquals(6, transport.requestCount)
@@ -196,85 +185,65 @@ class MobileMessagesSyncTest {
     }
 
     @Test
-    fun emptyAnswer_youngFence_discarded_revalidated() {
-        view = MobileInboxScope("alice", "observed", "young", 20_000)
+    fun emptyAnswer_reconcilesOnlyCurrentOwnerImmediately() {
         store.seed(listOf(makeMessage("cached")), alice)
+        store.seed(listOf(makeMessage("other")), bob)
+        MessageConsumptionLog(prefs).record("consumed", alice)
+        transport.enqueueIds()
         sync()
+
+        assertEquals(listOf("cached"), changes.single().removedIds)
+        assertEquals(changes, results)
+        assertTrue(store.ids(alice).isEmpty())
+        assertEquals(listOf("other"), store.ids(bob))
+        assertTrue(MessageConsumptionLog(prefs).pendingIds(alice).isEmpty())
+        assertEquals(T0, prefs.lastSyncedAtMillis)
+        scheduler.advanceUntilIdle()
+        assertEquals(1, transport.requestCount)
+    }
+
+    @Test
+    fun emptyAnswer_afterSameUserSignsInAgain_doesNotClearCache() {
+        store.seed(listOf(makeMessage("cached")), alice)
+        onFetch = { view = MobileInboxScope("alice", "observed", "replacement") }
+        transport.enqueueIds()
         sync()
-        assertTrue(results.all { it.isEmpty })
-        scheduler.advanceTimeBy(10_000)
-        assertEquals(2, transport.requestCount)
+        assertTrue(results.single().isEmpty)
+        assertTrue(changes.isEmpty())
         assertEquals(listOf("cached"), store.ids(alice))
         assertEquals(0L, prefs.lastSyncedAtMillis)
-        assertTrue(probes.isEmpty())
-
-        view = MobileInboxScope("alice", "observed", "young", 30_000)
-        scheduler.advanceUntilIdle()
-        assertEquals(3, transport.requestCount)
-        assertEquals(listOf("young"), probes)
-        assertEquals(listOf("cached"), changes.single().removedIds)
-        assertEquals(0, store.totalCount())
-        assertEquals(T0 + 10_000, prefs.lastSyncedAtMillis)
     }
 
     @Test
-    fun youngFence_timerNeverFetchesForReplacementSession() {
-        view = MobileInboxScope("alice", "observed", "young")
-        store.seed(listOf(makeMessage("cached")), alice)
-        sync()
-        view = MobileInboxScope("alice", "observed", "replacement")
-        scheduler.advanceUntilIdle()
-        assertEquals(1, transport.requestCount)
-        assertTrue(probes.isEmpty())
-        assertEquals(listOf("cached"), store.ids(alice))
-    }
-
-    @Test
-    fun youngFence_completedTimerCanBeScheduledAgainAfterGateReopens() {
-        view = MobileInboxScope("alice", "observed", "young", 20_000)
-        store.seed(listOf(makeMessage("cached")), alice)
-        sync()
-        every { analytics.enabled } returns false
-        scheduler.advanceUntilIdle()
-        assertEquals(1, transport.requestCount)
-
-        every { analytics.enabled } returns true
-        sync()
-        view = MobileInboxScope("alice", "observed", "young", 30_000)
-        scheduler.advanceUntilIdle()
-        assertEquals(3, transport.requestCount)
-        assertEquals(listOf("young"), probes)
-        assertEquals(listOf("cached"), changes.single().removedIds)
-    }
-
-    @Test
-    fun cancelledProbe_cancelsFetchWithoutDroppingFollowUp() {
-        store.seed(listOf(makeMessage("cached")), alice)
-        lateinit var fetch: Job
-        probe = {
-            fetch = currentCoroutineContext().job
-            throw CancellationException("probe cancelled")
-        }
-        transport.enqueueIds()
-        transport.enqueueIds("cached", "fresh")
+    fun identityChangedBeforeDispatch_skipsFetch() {
         coordinator.sync(true) { results.add(it.getOrThrow()) }
-        coordinator.sync(true) { results.add(it.getOrThrow()) }
+        view = MobileInboxScope("bob", "observed", "new-fence")
         scheduler.runCurrent()
 
-        assertTrue(fetch.isCancelled)
-        assertEquals(2, transport.requestCount)
-        assertEquals(2, results.size)
-        assertTrue(results.first().isEmpty)
-        assertEquals(listOf("fresh"), results.last().insertedIds)
-        assertTrue(changes.single().removedIds.isEmpty())
+        assertEquals(0, transport.requestCount)
+        assertTrue(results.single().isEmpty)
+        assertEquals(0L, prefs.lastSyncedAtMillis)
     }
 
     @Test
-    fun closeDuringProbe_completesAllCallersOnceAndKeepsCache() {
-        store.seed(listOf(makeMessage("cached")), alice)
-        probe = { awaitCancellation() }
+    fun logoutBeforeCallback_hidesChangesFromListenerAndCaller() {
+        val callbacks = mutableListOf<() -> Unit>()
+        post = { callbacks.add(it) }
+        transport.enqueueIds("received")
         sync()
-        assertEquals(listOf("fence"), probes)
+        assertEquals(listOf("received"), store.ids(alice))
+        view = MobileInboxScope(null)
+        callbacks.forEach { it() }
+        assertTrue(results.single().isEmpty)
+        assertTrue(changes.isEmpty())
+    }
+
+    @Test
+    fun closeDuringRetryDelay_completesAllCallersOnceAndKeepsCache() {
+        store.seed(listOf(makeMessage("cached")), alice)
+        transport.enqueue(500)
+        sync()
+        assertTrue(results.isEmpty())
         coordinator.sync(true) { results.add(it.getOrThrow()) }
         coordinator.close()
         scheduler.advanceUntilIdle()
@@ -285,36 +254,5 @@ class MobileMessagesSyncTest {
         assertEquals(listOf("cached"), store.ids(alice))
         assertEquals(0L, prefs.lastSyncedAtMillis)
         assertTrue(changes.isEmpty())
-    }
-
-    @Test
-    fun emptyAnswer_probeMismatch_discarded() {
-        store.seed(listOf(makeMessage("cached")), alice)
-        probe = { false }
-        sync()
-        probe = { error("probe unavailable") }
-        sync()
-        probe = {
-            view = MobileInboxScope("alice", "observed", "new-session")
-            true
-        }
-        sync()
-        assertEquals(listOf("fence", "fence", "fence"), probes)
-        assertEquals(listOf("cached"), store.ids(alice))
-        assertEquals(0L, prefs.lastSyncedAtMillis)
-        assertTrue(results.all { it.isEmpty })
-        assertTrue(changes.isEmpty())
-    }
-
-    @Test
-    fun emptyAnswer_emptyOwnerCacheDoesNotRequireProbe() {
-        store.seed(listOf(makeMessage("other")), bob)
-        view = MobileInboxScope("alice", "observed", "young")
-        sync()
-        scheduler.advanceUntilIdle()
-        assertEquals(1, transport.requestCount)
-        assertTrue(probes.isEmpty())
-        assertEquals(T0, prefs.lastSyncedAtMillis)
-        assertEquals(listOf("other"), store.ids(bob))
     }
 }

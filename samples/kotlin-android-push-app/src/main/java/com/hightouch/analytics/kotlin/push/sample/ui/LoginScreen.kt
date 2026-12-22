@@ -67,10 +67,10 @@ fun LoginScreen(mobile: Boolean, onResult: (String) -> Unit, onBack: () -> Unit)
                     val credential = jwt.ifEmpty { null }
                     jwt = ""
                     val result = HightouchPush.identify(userId, jwt = credential)
-                    val detail = if (result is HightouchPushIdentifyResult.Deferred) {
-                        "Deferred(${result.reason})"
-                    } else {
-                        result.toString()
+                    val detail = when (result) {
+                        HightouchPushIdentifyResult.ReusedLink -> "ReusedLink (no new JWT verification)"
+                        is HightouchPushIdentifyResult.Deferred -> "Deferred(${result.reason})"
+                        else -> result.toString()
                     }
                     onResult("Identify: $detail")
                 }

@@ -86,12 +86,12 @@ class HightouchPushPublicTypesTest {
         val version = HightouchPushConsentVersion.fromExternal(raw)
         val subscription = HightouchPushSubscription(
             "topic", HightouchPushSubscriptionStatus.SUBSCRIBED,
-            HightouchPushSubscription.Source.EXPLICIT, false, version,
+            HightouchPushSubscription.Source.EXPLICIT, version,
         )
         return listOf(
             HightouchMobileRegion.fromRawValue(user), HightouchPushJwtRequestReason.Rejected(error), failure(),
             Link.Unavailable(reason), Link.Linked(user, true), Link.Pending(user, error), Link.Pending(user),
-            Identify.Linked(true), Identify.Linked(false, error), Identify.AuthenticationFailed(error),
+            Identify.Linked(true), Identify.Linked(false, error), Identify.ReusedLink, Identify.AuthenticationFailed(error),
             Identify.Deferred(user), Identify.Unavailable(reason), Deletion.Failed(user), Deletion.Unavailable(reason),
             version, subscription, Consent.Loaded(subscription), Consent.Saved(subscription), Consent.Prepared(version),
             Consent.SavedUnverified(error), Consent.SavedUnverified(null), Consent.Indeterminate(null),

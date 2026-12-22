@@ -20,7 +20,6 @@ import com.hightouch.analytics.kotlin.push.HightouchPushUnavailableReason.UNSUPP
 import com.hightouch.analytics.kotlin.push.fcm.HightouchFirebaseMessagingService
 import java.io.File
 import java.security.MessageDigest
-import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -50,22 +49,20 @@ object Consumer {
             .setSmallIconResId(android.R.drawable.ic_dialog_info)
             .build()
         if (Build.VERSION.SDK_INT >= 23) {
-            val deviceId = UUID.randomUUID().toString()
-            val directory = seedJournals(context, deviceId)
+            val state = seedState(context)
             HightouchPush.initialize(analytics, config)
             runBlocking {
                 withTimeout(30_000) {
-                    exerciseMobile(directory, deviceId)
-                    // Re-open the SDK-written journals, including HOST session and migration.
+                    exerciseMobile(state)
+                    // Re-open the SDK-written state before clearing it.
                     HightouchPush.initialize(analytics, config)
                     check(HightouchPush.linkState == HightouchPushLinkState.RegistrationRequired)
+                    check(HightouchPush.userId == "fixture")
                     HightouchPush.wipeData()
-                    while (
-                        HightouchPush.dataDeletionStatus == HightouchPushDataDeletionStatus.Pending ||
-                        File(directory, "credential.bin").exists()
-                    ) delay(50)
+                    while (HightouchPush.dataDeletionStatus == HightouchPushDataDeletionStatus.Pending) delay(50)
                     check(HightouchPush.dataDeletionStatus == HightouchPushDataDeletionStatus.Confirmed)
-                    check(File(directory, "record.json").json().getString("phase") == "REVOKED")
+                    check(state.json().getString("deletion") == "confirmed")
+                    check(state.json().isNull("user"))
                 }
             }
             return
@@ -106,56 +103,30 @@ object Consumer {
         check(HightouchFirebaseMessagingService.handleMessageReceived(context, message))
     }
 
-    // Use v1 wire names, not SDK serializers or reflection: R8 must preserve the ability to
-    // read an older APK's files. Resume a mint with no credential and no registration attempt.
-    private fun seedJournals(context: Context, deviceId: String): File {
+    // Use literal field names: a minified build must read state from an unminified build.
+    private fun seedState(context: Context): File {
         val url = "https://api.us-east-1.hightouch.com/v1/mobile"
         val environment = """{"appId":"$APP","baseUrl":"$url"}"""
         val key = sha256("$APP\n$url").take(32)
         val directory = File(context.noBackupFilesDir, "hightouch/mobile/$key")
         check(directory.mkdirs() || directory.isDirectory)
-        File(directory, "intent.json").writeText(
-            """{
-                "v":1,"environment":$environment,"collectionOffRevision":1,"logoutRevision":1,
-                "migration":{"legacyDeviceId":null,"legacyToken":null,"appIdOriginal":"$APP",
-                    "writeKeyHash":"${sha256("minified")}","seed":"NO_EVIDENCE","looksRestored":false}
-            }""",
-        )
-        val stamp = """{"wall":${System.currentTimeMillis()},"elapsed":0,"boot":null}"""
-        File(directory, "record.json").writeText(
-            """{
-                "v":1,"environment":$environment,"phase":"MINTING","deviceId":"$deviceId",
-                "generation":"fixture","barrier":{"revision":1,"kind":"LOGOUT"},
-                "floors":{"REGISTRATION":{"setAt":$stamp,"duration":600000}},
-                "attempts":{"TOKEN":{"operation":"TOKEN","key":"fixture","body":null,"expected":0,
-                    "resulting":1,"cancel":null,"sessionId":null,"generation":"fixture",
-                    "fingerprint":"fixture","created":$stamp,"uncertain":false}}
-            }""",
-        )
-        return directory
+        return File(directory, "state.json").apply {
+            writeText("""{"env":$environment,"userSeq":7,"collectionOff":true,"retryAt":{"REGISTRATION":1}}""")
+        }
     }
 
-    private suspend fun exerciseMobile(directory: File, deviceId: String) = with(HightouchPush) {
+    private suspend fun exerciseMobile(file: File) = with(HightouchPush) {
         check(!isDataCollectionEnabled)
-        // Let the startup pass resolve the seeded logout before racing it with a new session.
-        while (linkState == HightouchPushLinkState.Unlinking) delay(50)
         check(linkState == HightouchPushLinkState.RegistrationRequired)
         check(identify("fixture", jwt = null) == HightouchPushIdentifyResult.Deferred("collection_disabled"))
         check(getGuestSubscription(TOPIC) == HightouchPushSubscriptionResult.NotGuest)
         check(getSubscription("fixture", TOPIC) == HightouchPushSubscriptionResult.Unavailable(DATA_COLLECTION_DISABLED))
 
-        // UNCONFIRMED is committed only after the Keystore write and verified read-back.
-        val file = File(directory, "record.json")
-        while (file.json().isNull("session")) delay(50)
         val record = file.json()
-        check(record.getString("deviceId") == deviceId)
-        check(record.getString("phase") == "UNCONFIRMED")
-        check(File(directory, "credential.bin").length() > 0)
-        check(record.getLong("logoutResolvedRevision") == 1L)
-        check(record.getJSONObject("floors").has("REGISTRATION"))
-        check(record.getJSONObject("attempts").getJSONObject("TOKEN").getString("operation") == "TOKEN")
-        check(record.getJSONObject("session").getString("origin") == "HOST")
-        check(File(directory, "intent.json").json().getJSONObject("migration").getString("seed") == "NO_EVIDENCE")
+        check(record.getLong("userSeq") == 8L)
+        check(record.getString("user") == "fixture")
+        check(record.getJSONObject("retryAt").getLong("REGISTRATION") == 1L)
+        check(!File(file.parentFile, "credential.bin").exists())
     }
 
     private fun File.json() = JSONObject(readText())

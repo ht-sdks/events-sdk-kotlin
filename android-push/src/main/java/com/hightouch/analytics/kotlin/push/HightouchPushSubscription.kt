@@ -1,5 +1,7 @@
 package com.hightouch.analytics.kotlin.push
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 enum class HightouchPushSubscriptionStatus { SUBSCRIBED, UNSUBSCRIBED }
 
 /** A consent snapshot. Pass its [version] back when saving the choice the user made. */
@@ -7,37 +9,38 @@ class HightouchPushSubscription(
     val topicId: String,
     val status: HightouchPushSubscriptionStatus,
     val source: Source,
-    /** Whether delivery is paused for this guest topic, or null for profiles. */
-    val guestPaused: Boolean?,
     val version: HightouchPushConsentVersion,
 ) {
     enum class Source { DEFAULT, EXPLICIT }
 
     override fun equals(other: Any?): Boolean =
         other is HightouchPushSubscription &&
-            topicId == other.topicId && status == other.status && source == other.source &&
-            guestPaused == other.guestPaused && version == other.version
+            topicId == other.topicId && status == other.status && source == other.source && version == other.version
 
     override fun hashCode(): Int {
         var result = topicId.hashCode()
         result = 31 * result + status.hashCode()
         result = 31 * result + source.hashCode()
-        result = 31 * result + guestPaused.hashCode()
         return 31 * result + version.hashCode()
     }
 
     override fun toString(): String =
-        "HightouchPushSubscription(status=$status, source=$source, guestPaused=$guestPaused)"
+        "HightouchPushSubscription(status=$status, source=$source)"
 }
 
 /**
  * Opaque, single-use version for a consent update. Keep it with the choice shown to the user.
- * A version issued by the SDK belongs to one subject, topic and session.
+ * The server checks the subject, topic and expiry. A dispatched update consumes this handle.
  */
 class HightouchPushConsentVersion private constructor(
     @get:JvmSynthetic internal val rawValue: String,
     @get:JvmSynthetic internal val binding: Any?,
 ) {
+    private val used = AtomicBoolean()
+
+    @get:JvmSynthetic internal val alreadyUsed: Boolean get() = used.get()
+    @JvmSynthetic internal fun consume(): Boolean = used.compareAndSet(false, true)
+
     override fun equals(other: Any?): Boolean =
         other is HightouchPushConsentVersion && rawValue == other.rawValue && binding === other.binding
 

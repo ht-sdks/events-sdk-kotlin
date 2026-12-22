@@ -5,7 +5,6 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -76,7 +75,6 @@ object HightouchPush {
     @SuppressLint("StaticFieldLeak")
     @Volatile private var snapshot: Snapshot? = null
     private var preInitToken: String? = null
-    private var warnedLegacy = false
     private var warnedSecondaryIdentity = false
     private var legacyStore: DeviceIdStore? = null
     @Volatile private var _lifecycleObserver: DefaultLifecycleObserver? = null
@@ -189,24 +187,20 @@ object HightouchPush {
                 analytics = analytics,
                 config = config,
                 previous = mobileBinding,
-                legacyId = { DeviceIdStore(appContext).readExisting() },
                 cachedToken = { prefs.value.token },
                 saveToken = { prefs.value.token = it },
-                resumeLegacy = { fetchCurrentFcmToken() },
             )
             val id: () -> String? = if (binding.mobile) {
                 { binding.deviceId }
             } else {
-                if (!warnedLegacy) {
-                    warnedLegacy = true
-                    Log.w(TAG, "Push on current Hightouch backends requires mobileRegion.")
-                }
                 val store = legacyStore ?: DeviceIdStore(appContext).also { legacyStore = it }
                 store.getOrCreate()
                 store::getOrCreate
             }
             val route = CepRoute(analytics, config.appId, id)
-            snapshot = Snapshot(appContext, config, route, binding, prefs, analytics.userId())
+            // A remembered Analytics user is not a Mobile sign-in, even when Mobile is unavailable.
+            val localUserId = if (binding.mobile) null else analytics.userId()
+            snapshot = Snapshot(appContext, config, route, binding, prefs, localUserId)
             val plugin = analytics.find(DeviceIdPlugin::class)
             if (plugin == null) analytics.add(DeviceIdPlugin(binding.mobile, id))
             else plugin.rebind(binding.mobile, id)
@@ -219,7 +213,7 @@ object HightouchPush {
         // start also rebinds messages. Never enter the messages coordinator under our monitor.
         if (binding !== mobileBinding) return
         binding.start(pending)
-        if (!binding.mobile && !binding.holdLegacy) fetchCurrentFcmToken(binding)
+        if (!binding.mobile) fetchCurrentFcmToken(binding)
     }
 
     // The Android 13+ permission dialog pauses the activity without triggering a new process onStart.
@@ -262,9 +256,10 @@ object HightouchPush {
         if (_lifecycleObserver != null) return
         val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
+                if (_lifecycleObserver !== this) return
                 val binding = mobileBinding ?: return
                 binding.foreground()
-                if (!binding.mobile && !binding.holdLegacy) fetchCurrentFcmToken(binding)
+                if (!binding.mobile) fetchCurrentFcmToken(binding)
             }
         }
         _lifecycleObserver = observer
@@ -273,10 +268,10 @@ object HightouchPush {
         }
     }
 
-    /** Legacy only. Mobile fetches carry engine-specific observation and retirement epochs. */
-    private fun fetchCurrentFcmToken(binding: MobileBinding? = mobileBinding) {
+    /** Legacy only. Mobile manages its own token fetches. */
+    private fun fetchCurrentFcmToken(binding: MobileBinding) {
         val current = snapshot ?: return
-        if (current.binding !== binding || current.binding.mobile || current.binding.holdLegacy) return
+        if (current.binding !== binding || binding.mobile) return
         val messaging = try {
             FirebaseMessaging.getInstance()
         } catch (_: IllegalStateException) {
@@ -401,12 +396,6 @@ object HightouchPush {
         ) return false
         prefs.token = token
         analytics.setDeviceToken(token)
-        if (binding.holdLegacy) {
-            // Resume through the normal fetch gate after decommission, even for the same token.
-            prefs.lastUploadedAtMillis = 0L
-            prefs.lastReportedNotificationPermission = null
-            return false
-        }
         // User info is applied to events asynchronously; stamp the userId captured now so a
         // concurrent identify/reset can't attribute this event to the wrong user.
         val capturedUserId = localUserId
@@ -479,9 +468,12 @@ object HightouchPush {
             return CompletableDeferred(HightouchPushIdentifyResult.AuthenticationFailed(HightouchPushJwtError.INVALID))
         }
         val previous = binding.userId
+        val previousAnalyticsUser = localUserId ?: analytics.userId()
         val result = binding.identify(userId, jwt)
         // A new link-intent replaces the previous link. Public logout would cancel this session.
-        if ((previous != null && previous != userId) || (localUserId != null && localUserId != userId)) {
+        if ((previous != null && previous != userId) ||
+            (previousAnalyticsUser != null && previousAnalyticsUser != userId)
+        ) {
             analytics.reset()
         }
         analytics.identify(userId, traits)
@@ -497,7 +489,10 @@ object HightouchPush {
         if (binding.mobile) binding.setJwt(userId, jwt)
     }
 
-    /** Sign in and wait for the first Mobile link result. Pass null to use the auth handler. */
+    /**
+     * Sign in and wait for the first Mobile link result. Pass null to use the auth handler.
+     * [HightouchPushIdentifyResult.ReusedLink] does not verify the supplied JWT.
+     */
     @JvmSynthetic
     suspend fun identify(userId: String, jwt: String?): HightouchPushIdentifyResult =
         identify(userId, emptyJsonObject, jwt)
@@ -549,7 +544,7 @@ object HightouchPush {
         // the event is attributed asynchronously — without the explicit stamp below, the
         // "disabled" event usually lands under the post-reset anonymous user.
         val outgoingAnonymousId = analytics.anonymousId()
-        if (!binding.holdLegacy) prefs.token?.let { token ->
+        prefs.token?.let { token ->
             CepEventTracking.track(
                 name = CepEventTracking.PUSH_TOKEN_EVENTS,
                 properties = buildJsonObject {
@@ -589,26 +584,25 @@ object HightouchPush {
     fun wipeData(): Unit = synchronized(this) {
         val current = requireSnapshot()
         val binding = current.binding
-        if (binding.mobile) current.warnIfSecondaryProcess()
-        if (binding.mobile || binding.holdLegacy) binding.wipe()
+        if (binding.mobile) {
+            current.warnIfSecondaryProcess()
+            binding.wipe()
+        }
         current.analytics.dataCollectionEnabled = false
         if (!binding.mobile) {
-            current.deleteLegacy(current.route.deviceId())
+            current.deleteLegacy()
             current.prefs.lastUploadedAtMillis = 0L
             current.prefs.lastReportedNotificationPermission = null
-        } else if (Build.VERSION.SDK_INT < 23 && current.analytics.enabled) {
-            // Capture identity before the reset; the legacy proof and cached token are read off-thread.
-            val outgoingAnonymousId = current.analytics.anonymousId()
-            binding.withLegacyWipeEvidence { id -> current.deleteLegacy(id, outgoingAnonymousId) }
         }
         current.clearLocalUser()
-        if (binding.mobile || binding.holdLegacy) binding.wake()
+        if (binding.mobile) binding.wake()
     }
 
-    private fun Snapshot.deleteLegacy(deviceId: String?, outgoingAnonymousId: String = analytics.anonymousId()) {
+    private fun Snapshot.deleteLegacy() {
         val outgoingUserId = localUserId
         val token = prefs.token
-        if (analytics.enabled && (deviceId != null || token != null)) {
+        if (analytics.enabled && (token != null || route.deviceId() != null)) {
+            val outgoingAnonymousId = analytics.anonymousId()
             CepEventTracking.track(
                 name = CepEventTracking.PUSH_TOKEN_EVENTS,
                 properties = buildJsonObject {
@@ -624,9 +618,6 @@ object HightouchPush {
                     }
                 },
                 bypassDataCollection = true,
-                analytics = analytics,
-                appId = config.appId,
-                deviceId = deviceId?.let { DeviceIdOverride.Explicit(it) } ?: DeviceIdOverride.Omit,
             )
             analytics.flush()
         }
@@ -673,9 +664,9 @@ object HightouchPush {
             val analytics = state.analytics
             val binding = state.binding
             val changed = enabled != analytics.dataCollectionEnabled
-            if (changed && (binding.mobile || binding.holdLegacy)) binding.collection(enabled)
+            if (changed && binding.mobile) binding.collection(enabled)
             analytics.dataCollectionEnabled = enabled
-            if (binding.mobile || binding.holdLegacy) binding.wake()
+            if (binding.mobile) binding.wake()
             if (!enabled || !changed) return
             if (!binding.mobile) state.prefs.token?.let { token ->
                 if (state.registerLegacy(token, force = true)) analytics.flush()
@@ -852,7 +843,6 @@ object HightouchPush {
             val current = snapshot
             snapshot = null
             preInitToken = null
-            warnedLegacy = false
             warnedSecondaryIdentity = false
             legacyStore = null
             current?.analytics?.let { a -> a.find(DeviceIdPlugin::class)?.let(a::remove) }
@@ -860,13 +850,11 @@ object HightouchPush {
             _activityResumeCallbacks = null
             _activityResumeApplication = null
             _lifecycleObserver?.let { observer ->
-                try {
-                    ProcessLifecycleOwner.get().lifecycle.removeObserver(observer)
-                } catch (_: Throwable) {
-                    // ProcessLifecycleOwner may be uninitialized in a bare test env; ignore.
-                }
+                _lifecycleObserver = null
+                val remove = Runnable { ProcessLifecycleOwner.get().lifecycle.removeObserver(observer) }
+                if (Looper.myLooper() == Looper.getMainLooper()) remove.run()
+                else Handler(Looper.getMainLooper()).post(remove)
             }
-            _lifecycleObserver = null
             current?.binding
         }
         previous?.close()

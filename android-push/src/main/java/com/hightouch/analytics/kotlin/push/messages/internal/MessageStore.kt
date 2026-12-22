@@ -93,12 +93,6 @@ internal class MessageStore(
         return db.rawQuery(sql, args).use { if (it.moveToFirst()) it.getInt(0) else 0 }
     }
 
-    /** Includes expired and undecodable rows: an empty reconcile would remove those too. */
-    fun hasRows(owner: MessageOwner): Boolean = db.rawQuery(
-        "SELECT 1 FROM ${MessageStoreSchema.TABLE} WHERE ${Col.OWNER_KEY} = ? LIMIT 1",
-        arrayOf(owner.storageKey),
-    ).use { it.moveToFirst() }
-
     /**
      * The owner predicate is unconditional: it is what keeps one user from reading another's rows.
      * Expiry is `expiresAt IS NULL OR expiresAt > now`, the complement of [pruneExpired]'s `<=`.
@@ -284,11 +278,6 @@ internal class MessageStore(
     // endregion
 
     // region Prune and delete
-
-    /** Decommission is app-wide, unlike a user's clearCachedMessages. */
-    fun clearAllOwners() = synchronized(writeLock) {
-        db.delete(MessageStoreSchema.TABLE, null, null)
-    }
 
     /**
      * Reclaims disk space used by expired rows, across owners. Space only: reads already hide

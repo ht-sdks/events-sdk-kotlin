@@ -46,6 +46,7 @@ sealed class HightouchPushLinkState {
         override fun toString(): String = "Pending(error=$error)"
     }
 
+    /** [verified] refers to the JWT that established this link, not a later replacement. */
     class Linked(val userId: String, val verified: Boolean) : HightouchPushLinkState() {
         override fun equals(other: Any?): Boolean =
             other is Linked && userId == other.userId && verified == other.verified
@@ -57,7 +58,7 @@ sealed class HightouchPushLinkState {
 
 /** Result of a push identify call that requests confirmation. New cases may be added. */
 sealed class HightouchPushIdentifyResult {
-    /** A warning means the server accepted the link without verification. */
+    /** The server established a new link. A warning means it accepted the link without verification. */
     class Linked(
         val verified: Boolean,
         val warning: HightouchPushJwtError? = null,
@@ -67,6 +68,15 @@ sealed class HightouchPushIdentifyResult {
 
         override fun hashCode(): Int = 31 * verified.hashCode() + warning.hashCode()
         override fun toString(): String = "Linked(verified=$verified, warning=$warning)"
+    }
+
+    /**
+     * This user was already linked. No new link was requested, so this result says nothing
+     * about the validity of a JWT supplied to this call. See [HightouchPush.linkState] for
+     * the verification status of the original link.
+     */
+    object ReusedLink : HightouchPushIdentifyResult() {
+        override fun toString(): String = "ReusedLink"
     }
 
     object RegistrationRequired : HightouchPushIdentifyResult() {

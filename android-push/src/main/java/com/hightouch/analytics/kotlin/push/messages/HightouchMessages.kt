@@ -58,12 +58,9 @@ object HightouchMessages {
         val config: HightouchMessagesConfig,
         val preferences: MessagesPreferences,
         val mobileScope: (() -> MobileInboxScope)?,
-        val confirmFence: suspend (String) -> Boolean,
     )
 
     @Volatile private var binding: Binding? = null
-    private val cacheLock = Any()
-    @Volatile private var cacheEpoch = Any()
     private var store: MessageStore? = null
     private var storeFile: File? = null
     private var coordinator: MessagesSyncCoordinator? = null
@@ -106,10 +103,9 @@ object HightouchMessages {
         context: Context,
         config: HightouchMessagesConfig,
         mobileScope: (() -> MobileInboxScope)? = null,
-        confirmFence: suspend (String) -> Boolean = { false },
     ) {
         val appContext = context.applicationContext ?: context
-        val next = Binding(analytics, config, MessagesPreferences(appContext), mobileScope, confirmFence)
+        val next = Binding(analytics, config, MessagesPreferences(appContext), mobileScope)
         val location = testStoreLocation ?: MessageStoreLocation.AppContainer
         val previous = synchronized(stateLock) {
             binding = next
@@ -136,44 +132,6 @@ object HightouchMessages {
             coordinator.also { coordinator = null }
         }
         previous?.close()
-    }
-
-    /**
-     * Blocking decommission step, called off main even if this launch has messages disabled.
-     * Serialize with open/rebind, retire old writes and only report success after both stores clear.
-     */
-    @JvmSynthetic
-    internal fun clearLocalState(context: Context): Boolean = try {
-        if (onSetupThread.get() == true) purge(context)
-        else setupExecutor.submit<Boolean> { purge(context) }.get()
-    } catch (_: InterruptedException) {
-        Thread.currentThread().interrupt()
-        false
-    } catch (_: Exception) {
-        false
-    }
-
-    private fun purge(context: Context): Boolean {
-        val (current, old, opened) = synchronized(stateLock) {
-            Triple(binding, coordinator.also { coordinator = null }, store)
-        }
-        old?.close()
-        synchronized(cacheLock) {
-            cacheEpoch = Any()
-            if (opened != null) {
-                opened.clearAllOwners()
-            } else {
-                val temporary = MessageStore(context, testStoreLocation ?: MessageStoreLocation.AppContainer)
-                try {
-                    temporary.clearAllOwners()
-                } finally {
-                    temporary.close()
-                }
-            }
-            if (!MessagesPreferences(context).clearDurably()) return false
-        }
-        if (current != null) configureSyncCoordinator(current, opened)
-        return true
     }
 
     /**
@@ -217,33 +175,34 @@ object HightouchMessages {
 
     /** A null `store` (failed to open) clears the coordinator, so syncs become no-ops. */
     private fun configureSyncCoordinator(current: Binding, store: MessageStore?) {
-        if (store == null || binding !== current) return
         val analytics = current.analytics
         val config = current.config
-        val transport = testTransport
-        val client = if (transport != null) {
-            MessagesHTTPClient(analytics, config, transport)
+        val prefs = current.preferences
+        val created = if (store == null) {
+            null
         } else {
-            MessagesHTTPClient(analytics, config)
+            val transport = testTransport
+            val client = if (transport != null) {
+                MessagesHTTPClient(analytics, config, transport)
+            } else {
+                MessagesHTTPClient(analytics, config)
+            }
+            MessagesSyncCoordinator(
+                analytics = analytics,
+                config = config,
+                store = store,
+                client = client,
+                preferences = prefs,
+                ownerProvider = ::legacyOwner,
+                deviceTokenProvider = { HightouchPush.fcmToken },
+                suppressedIds = ::suppressedIds,
+                onChange = { change -> notifyOnMain(current, change) },
+                mobileScope = current.mobileScope,
+                isBound = { binding === current },
+            )
         }
-        val epoch = cacheEpoch
-        val isBound = { binding === current && cacheEpoch === epoch }
-        val created = MessagesSyncCoordinator(
-            analytics = analytics,
-            config = config,
-            store = store,
-            client = client,
-            preferences = current.preferences,
-            ownerProvider = ::legacyOwner,
-            deviceTokenProvider = { HightouchPush.fcmToken },
-            suppressedIds = ::suppressedIds,
-            onChange = { change -> if (isBound()) notifyOnMain(current, change) },
-            mobileScope = current.mobileScope,
-            confirmFence = current.confirmFence,
-            isBound = isBound,
-        )
         synchronized(stateLock) {
-            if (isBound()) coordinator = created else created.close()
+            if (binding === current) coordinator = created else created?.close()
         }
     }
 
@@ -272,23 +231,17 @@ object HightouchMessages {
         if (current.mobileScope != null) current.mobileScope.invoke().owner else legacyOwner(current.analytics)
 
     /** An owner ID alone can be reused in a different workspace before an async read returns. */
-    private data class OwnedStore(val store: MessageStore, val owner: MessageOwner, val source: Binding, val epoch: Any) {
-        fun isCurrent() = binding === source && epoch === cacheEpoch && resolveOwner(source) == owner
-
-        /** Do not let a delayed delete or log update cross an environment purge. */
-        fun <T> mutate(block: () -> T): T? = synchronized(cacheLock) {
-            if (epoch === cacheEpoch) block() else null
-        }
+    private data class OwnedStore(val store: MessageStore, val owner: MessageOwner, val source: Binding) {
+        fun isCurrent() = binding === source && resolveOwner(source) == owner
     }
 
     /** Blocks until a pending [initialize] has opened the store. */
     private fun currentStoreAndOwner(): OwnedStore? {
         awaitSetup()
-        val epoch = cacheEpoch
         val (current, store) = synchronized(stateLock) { binding to store }
         if (current == null || store == null) return null
         val owner = resolveOwner(current) ?: return null
-        return OwnedStore(store, owner, current, epoch)
+        return OwnedStore(store, owner, current)
     }
 
     private fun reportError(error: Exception) {
@@ -398,15 +351,12 @@ object HightouchMessages {
     @JvmStatic
     @JvmOverloads
     fun clearCachedMessages(completion: ((Int) -> Unit)? = null) {
-        val target = currentStoreAndOwner() ?: return completeOnMain(completion, 0)
-        val (store, owner) = target
-        target.mutate {
-            dismissalLog()?.clear(owner)
-            consumptionLog()?.clear(owner)
-        }
+        val (store, owner) = currentStoreAndOwner() ?: return completeOnMain(completion, 0)
+        dismissalLog()?.clear(owner)
+        consumptionLog()?.clear(owner)
         ioScope.launch {
             val removedIds = try {
-                target.mutate { store.deleteAll(owner) }.orEmpty()
+                store.deleteAll(owner)
             } catch (e: Exception) {
                 reportError(e)
                 emptyList()
@@ -432,8 +382,7 @@ object HightouchMessages {
      * runs on the main thread with the number removed.
      */
     internal fun deleteMessages(messageIds: List<String>, completion: ((Int) -> Unit)? = null) {
-        val target = currentStoreAndOwner() ?: return completeOnMain(completion, 0)
-        val (store, owner) = target
+        val (store, owner) = currentStoreAndOwner() ?: return completeOnMain(completion, 0)
         ioScope.launch {
             val removed = try {
                 // The store reports only a count, so the ids that existed are read first.
@@ -441,7 +390,7 @@ object HightouchMessages {
                 if (existing.isEmpty()) {
                     0
                 } else {
-                    (target.mutate { store.delete(existing, owner) } ?: 0).also { count ->
+                    store.delete(existing, owner).also { count ->
                         if (count > 0) notifyChange(HightouchMessagesChange(removedIds = existing))
                     }
                 }
@@ -467,18 +416,17 @@ object HightouchMessages {
     // Records before deleting: the delete is asynchronous, and the record is what stops a racing
     // sync from re-inserting the row.
     internal fun removeDismissed(messageId: String) {
-        val target = currentStoreAndOwner() ?: return
-        val (store, owner) = target
+        val (store, owner) = currentStoreAndOwner() ?: return
         try {
             if (store.message(messageId, owner) == null) return
         } catch (e: Exception) {
             reportError(e)
             return
         }
-        target.mutate { dismissalLog()?.record(listOf(messageId), owner) }
+        dismissalLog()?.record(listOf(messageId), owner)
         ioScope.launch {
             val removed = try {
-                target.mutate { store.delete(messageId, owner) } ?: 0
+                store.delete(messageId, owner)
             } catch (e: Exception) {
                 reportError(e)
                 0
@@ -561,8 +509,7 @@ object HightouchMessages {
     @JvmStatic
     @JvmOverloads
     fun trackConsumed(messageId: String, attributionId: String? = null, completion: ((Boolean) -> Unit)? = null) {
-        val target = currentStoreAndOwner() ?: return completeOnMain(completion, false)
-        val (store, owner) = target
+        val (store, owner) = currentStoreAndOwner() ?: return completeOnMain(completion, false)
         val cached = try {
             store.message(messageId, owner) != null
         } catch (e: Exception) {
@@ -570,11 +517,11 @@ object HightouchMessages {
             false
         }
         if (!cached) return completeOnMain(completion, false)
-        if (target.mutate { consumptionLog()?.record(messageId, owner) } != true) return completeOnMain(completion, false)
+        if (consumptionLog()?.record(messageId, owner) != true) return completeOnMain(completion, false)
         trackLifecycleEvent(CepEventTracking.MESSAGE_CONSUMED, messageId, attributionId = attributionId)
         ioScope.launch {
             val removed = try {
-                target.mutate { store.delete(messageId, owner) } ?: 0
+                store.delete(messageId, owner)
             } catch (e: Exception) {
                 reportError(e)
                 0
@@ -796,9 +743,8 @@ object HightouchMessages {
     /** Calls the configured and registered listeners on the main thread. */
     internal fun notifyChange(change: HightouchMessagesChange) {
         val source = binding
-        val epoch = cacheEpoch
         MessagesMainThread.post {
-            if (binding === source && cacheEpoch === epoch) notifyOnMain(source, change)
+            if (binding === source) notifyOnMain(source, change)
         }
     }
 
@@ -823,7 +769,6 @@ object HightouchMessages {
         }
         binding = null
         coordinator?.close()
-        cacheEpoch = Any()
         previous?.preferences?.clear()
         observer?.let {
             try {

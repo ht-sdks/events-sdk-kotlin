@@ -90,7 +90,7 @@ class ConsentCoordinatorTest {
     }
 
     @Test
-    fun guestWriteUsesExactLinkAndConsentVersionsAndDoesNotAllowCompetingScreen() = runTest {
+    fun guestWriteUsesExactVersionsAndServerDecidesCompetingScreenStaleness() = runTest {
         val f = ConsentFixture(this)
         val a = f.guestVersion()
         val b = f.guestVersion()
@@ -98,7 +98,7 @@ class ConsentCoordinatorTest {
         assertEquals(Result.Deferred("evidence_pending"), f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, a))
         f.state = f.state.copy(evidencePending = false)
         val saved = f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, a) as Result.Saved
-        assertEquals(true, saved.subscription.guestPaused)
+        assertEquals(Status.SUBSCRIBED, saved.subscription.status)
         assertEquals("v3", saved.subscription.version.rawValue)
         val request = f.requests.last()
         assertSame(f.credential, request.credential)
@@ -107,9 +107,11 @@ class ConsentCoordinatorTest {
         assertEquals(8_000_000_001L, fields.version("expectedLinkVersion"))
         assertEquals("v1", fields.text("expectedConsentVersion"))
         assertEquals("subscribed", fields.text("consentStatus"))
-        assertEquals(Result.NeedsVersion(VersionReason.INVALIDATED), f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, b))
+        f.respond = { MobileResponse(409, "stale_consent") }
+        assertEquals(Result.StaleConsent, f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, b))
+        assertEquals("v2", f.requests.last().body!!.jsonObjectOrNull()!!.text("expectedConsentVersion"))
         assertEquals(Result.NeedsVersion(VersionReason.ALREADY_USED), f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, a))
-        assertEquals(3, f.requests.size)
+        assertEquals(4, f.requests.size)
         assertTrue(f.callbacks.isEmpty())
     }
 
@@ -148,24 +150,40 @@ class ConsentCoordinatorTest {
         assertEquals("P", f.failures.single().userId)
         assertEquals("session.jwt.value", f.cache.link(f.state).initial(ask = false))
         f.respond = { f.success(it) }
-        assertTrue(f.update(version, "third.jwt.value") is Result.Saved)
+        assertEquals(Result.NeedsVersion(VersionReason.ALREADY_USED), f.update(version, "third.jwt.value"))
+        assertTrue(f.update(Version.fromExternal("new-choice"), "third.jwt.value") is Result.Saved)
         assertEquals("session.jwt.value", f.cache.link(f.state).initial(ask = false))
     }
 
     @Test
-    fun definitiveRefusalsLeaveVersionUsableButStaleConsentKillsIt() = runTest {
+    fun versionIsSingleUseOnceDispatchedEvenOnRefusal() = runTest {
+        val f = ConsentFixture(this)
+        for ((response, expected) in listOf(
+            MobileResponse(429) to Result.Deferred("rate_limited"),
+            MobileResponse(503, "verification_unavailable") to Result.Deferred("retry"),
+            MobileResponse(403, "forbidden") to Result.Rejected("forbidden"),
+            MobileResponse(409, "stale_consent") to Result.StaleConsent,
+        )) {
+            f.respond = { response }
+            val version = Version.fromExternal("choice")
+            assertEquals(expected, f.update(version))
+            assertEquals(Result.NeedsVersion(VersionReason.ALREADY_USED), f.update(version))
+        }
+        assertEquals(4, f.requests.size)
+    }
+
+    @Test
+    fun twoQueuedCallsCanOnlyDispatchTheSameHandleOnce() = runTest {
         val f = ConsentFixture(this)
         val version = Version.fromExternal("choice")
-        f.respond = { MobileResponse(429) }
-        assertEquals(Result.Deferred("rate_limited"), f.update(version))
-        f.respond = { MobileResponse(503, "verification_unavailable") }
-        assertEquals(Result.Deferred("retry"), f.update(version))
-        f.respond = { MobileResponse(403, "forbidden") }
-        assertEquals(Result.Rejected("forbidden"), f.update(version))
-        f.respond = { MobileResponse(409, "stale_consent") }
-        assertEquals(Result.StaleConsent, f.update(version))
-        assertEquals(Result.NeedsVersion(VersionReason.ALREADY_USED), f.update(version))
-        assertEquals(4, f.requests.size)
+        f.slot.lock()
+        val first = async { f.update(version, "a.b.c") }
+        val second = async { f.update(version, "a.b.c") }
+        runCurrent()
+        f.slot.unlock()
+        assertTrue(first.await() is Result.Saved)
+        assertEquals(Result.NeedsVersion(VersionReason.ALREADY_USED), second.await())
+        assertEquals(1, f.requests.size)
     }
 
     @Test

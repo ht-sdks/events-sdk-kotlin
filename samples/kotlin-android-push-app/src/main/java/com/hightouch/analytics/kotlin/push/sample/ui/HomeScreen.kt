@@ -25,8 +25,8 @@ fun HomeScreen(
 
     SampleScreen("home", "Push QA") {
         Field("status.lastResult", "Last result", lastResult)
-        Field("status.userId", "User ID", userId ?: "Guest")
-        Field("status.linkState", "Link state", state.linkState)
+        Field("status.userId", "Requested user ID", userId ?: "None")
+        Field("status.linkState", "Link state (verification at link time)", state.linkState)
         Field("status.dataDeletionStatus", "Data deletion status", state.deletionStatus)
         Action("home.settings", "Settings", onClick = onOpenSettings)
         Action("home.login", if (userId == null) "Log in" else "Switch user", onClick = onLogin)
@@ -35,7 +35,9 @@ fun HomeScreen(
             HightouchPush.logout()
             onResult("Logout requested")
         }
-        Action("home.consent", "Subscription consent", onClick = onOpenConsent)
+        if (mobile) {
+            Action("home.consent", "Subscription consent", onClick = onOpenConsent)
+        }
         if (mobile && userId != null) {
             Input("home.jwt", "JWT for current user", jwt, secret = true) { jwt = it }
             Action("home.setJwt", "Set JWT", enabled = jwt.isNotEmpty()) {

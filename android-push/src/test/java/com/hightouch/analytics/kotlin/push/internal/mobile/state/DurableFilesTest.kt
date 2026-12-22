@@ -15,7 +15,7 @@ class DurableFilesTest {
     @TempDir lateinit var root: File
 
     private val bytes = byteArrayOf(1, 2, 3)
-    private val files by lazy { AndroidDurableFiles(root, File::exists) { } }
+    private val files by lazy { AndroidDurableFiles(root.canonicalFile, File::exists) }
 
     @Test
     fun existingButUnreadableNeverMeansMissing() {
@@ -26,7 +26,7 @@ class DurableFilesTest {
         File(root, "b").createNewFile()
         assertEquals(ReadResult.Inaccessible, files.list("b"))
         for (failure in listOf(FileNotFoundException(), SecurityException(), IOException())) {
-            val broken = AndroidDurableFiles(root, { throw failure }) { }
+            val broken = AndroidDurableFiles(root.canonicalFile) { throw failure }
             assertEquals(ReadResult.Inaccessible, broken.read("b"))
             assertEquals(ReadResult.Inaccessible, broken.list(""))
             assertFalse(broken.delete("b"))
@@ -44,35 +44,25 @@ class DurableFilesTest {
         File(root, "file.tmp").writeText("interrupted")
         assertEquals(WriteResult.Written, files.replace("file", byteArrayOf(5)))
         assertEquals(listOf("file"), (files.list("") as ReadResult.Ok).value)
-        assertTrue(files.rename("file", "stale"))
-        assertArrayEquals(byteArrayOf(5), (files.read("stale") as ReadResult.Ok).value)
+        assertArrayEquals(byteArrayOf(5), (files.read("file") as ReadResult.Ok).value)
         assertFalse(files.delete(""))
-        assertTrue(files.delete("stale"))
-        assertTrue(files.delete("stale"))
+        assertTrue(files.delete("file"))
+        assertTrue(files.delete("file"))
     }
 
     @Test
-    fun failedDirectorySyncIsCommittedAndRetriedOnNextMutation() {
-        val syncs = mutableListOf<File>()
-        val flaky = AndroidDurableFiles(root, File::exists) {
-            syncs += it
-            if (syncs.size == 1) throw IOException()
-        }
-        assertEquals(WriteResult.WrittenNotSynced, flaky.replace("file", bytes))
-        assertArrayEquals(bytes, (flaky.read("file") as ReadResult.Ok).value)
-        assertTrue(flaky.mkdir("other"))
-        flaky.retryPendingSyncs()
-        assertEquals(listOf(root, root, root), syncs)
-    }
-
-    @Test
-    fun pathsCannotEscapeOrOpenTheLock() {
+    fun pathsCannotEscapeOrFollowSymlinks() {
         Files.createSymbolicLink(File(root, "link").toPath(), root.toPath().parent)
-        for (path in listOf("../other", "link/other", "/other", "./other", "engine.lock")) {
+        for (path in listOf("../other", "link/other", "/other", "./other", "a//b", "a\u0000b")) {
             assertEquals(ReadResult.Inaccessible, files.read(path))
+            assertEquals(ReadResult.Inaccessible, files.list(path))
             assertEquals(WriteResult.Failed, files.replace(path, bytes))
             assertFalse(files.mkdir(path))
             assertFalse(files.delete(path))
         }
+        val target = File(root, "other").apply { writeBytes(bytes) }
+        Files.createSymbolicLink(File(root, "file.tmp").toPath(), target.toPath())
+        assertEquals(WriteResult.Failed, files.replace("file", byteArrayOf(4)))
+        assertArrayEquals(bytes, target.readBytes())
     }
 }

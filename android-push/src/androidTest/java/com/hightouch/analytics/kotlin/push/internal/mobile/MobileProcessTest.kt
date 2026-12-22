@@ -19,6 +19,8 @@ import com.hightouch.analytics.kotlin.push.HightouchPushUnavailableReason
 import com.hightouch.analytics.kotlin.push.fcm.HightouchFirebaseMessagingService
 import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
+import com.hightouch.analytics.kotlin.push.internal.mobile.engine.State
+import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -47,14 +49,12 @@ class SecondaryTokenService : FirebaseMessagingService() {
         onNewToken("secondary-token")
 
         // Read the preference in the writing process: the main process's cached copy could
-        // otherwise hide a regression. Deliberately bypass root() for the independent lock probe.
-        val acquired = EngineLock.acquire(File(noBackupFilesDir, "hightouch/mobile"))
+        // otherwise hide a regression.
         val unsupported = HightouchPushLinkState.Unavailable(HightouchPushUnavailableReason.UNSUPPORTED_PLATFORM)
         val result = JSONObject()
             .put("pid", Process.myPid())
             .put("main", platform.isMainProcess())
             .put("hasRoot", platform.root() != null)
-            .put("acquired", acquired)
             .put("unsupported", HightouchPush.linkState == unsupported)
             .put("tokenUnchanged", PushPreferences(this).token == "main-token")
         File(cacheDir, PROBE).writeText(result.toString())
@@ -69,10 +69,13 @@ class SecondaryTokenService : FirebaseMessagingService() {
 @SdkSuppress(minSdkVersion = 23)
 class MobileProcessTest {
     @Test
-    fun secondInitializeKeepsLockAndSecondaryTokenIsInert() {
+    fun onlyMainProcessCanUseMobileStorageAndSecondaryTokenIsInert() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val root = requireNotNull(MobilePlatform(context).root())
+        resetMobileTestStorage(context)
+        val platform = MobilePlatform(context)
+        assertTrue(platform.isMainProcess())
+        val root = requireNotNull(platform.root())
         val analytics = Analytics("main", context) { autoAddSegmentDestination = false }
         val connected = CountDownLatch(1)
         val connection = object : ServiceConnection {
@@ -82,14 +85,13 @@ class MobileProcessTest {
         val probe = File(context.cacheDir, PROBE)
         probe.delete()
         val prefs = context.getSharedPreferences(PushPreferences.FILE_NAME, Context.MODE_PRIVATE)
-        val original = prefs.getString(PushPreferences.KEY_FCM_TOKEN, null)
         try {
             repeat(2) { HightouchPush.initialize(analytics, config) }
             assertFalse(HightouchPush.linkState is HightouchPushLinkState.Unavailable)
-            assertTrue(File(root, "engine.lock").isFile)
-            // Wait for the engine to finish the initial credential mint and journal merge.
-            // This host has no Firebase credentials and supplies no provider token.
+            // Without Firebase credentials or a provider token, only the desired user is persisted.
             runBlocking { withTimeout(30_000) { HightouchPush.identify("probe", jwt = null) } }
+            val env = requireNotNull(MobileEnvironment.from(config))
+            assertEquals("probe", State.read(AndroidDurableFiles(root), env).user)
             assertTrue(prefs.edit().putString(PushPreferences.KEY_FCM_TOKEN, "main-token").commit())
             val legacy = File(context.noBackupFilesDir, DeviceIdStore.FILE_NAME)
             assertFalse(legacy.exists())
@@ -102,7 +104,6 @@ class MobileProcessTest {
                 assertNotEquals(Process.myPid(), result.getInt("pid"))
                 assertFalse(result.getBoolean("main"))
                 assertFalse(result.getBoolean("hasRoot"))
-                assertFalse(result.getBoolean("acquired"))
                 assertTrue(result.getBoolean("unsupported"))
                 assertTrue(result.getBoolean("tokenUnchanged"))
                 assertFalse(legacy.exists())
@@ -112,15 +113,14 @@ class MobileProcessTest {
             }
         } finally {
             probe.delete()
-            prefs.edit().putString(PushPreferences.KEY_FCM_TOKEN, original).commit()
-            instrumentation.runOnMainSync { HightouchPush.resetForTesting() }
+            HightouchPush.resetForTesting()
+            prefs.edit().remove(PushPreferences.KEY_FCM_TOKEN).commit()
             analytics.shutdown()
         }
     }
 
-    // Never open engine.lock here: closing a second descriptor would release the POSIX lock.
     private fun snapshot(root: File) = root.walkTopDown().associate {
-        val hash = if (it.isFile && it.name != "engine.lock") it.readBytes().contentHashCode() else null
+        val hash = if (it.isFile) it.readBytes().contentHashCode() else null
         it.relativeTo(root).path to (it.lastModified() to hash)
     }
 }

@@ -122,69 +122,29 @@ class MobileDeviceIdPluginTest {
     }
 
     @Test
-    fun `explicit cleanup uses the original route and only its properties can carry the token`() {
-        val first = Collector("cleanup")
+    fun `mobile enrichment follows installation changes without exposing the token or trusting payload IDs`() {
+        val first = Collector("mobile")
         HightouchPush.initialize(first.analytics, mobile)
         assertNull(first.analytics.find(DeviceToken::class))
         val plugin = first.analytics.find(DeviceIdPlugin::class)!!
         var id: String? = "mobile-id"
         plugin.rebind(mobile = true) { id }
         first.analytics.add(DeviceToken("host-fcm"))
-        CepEventTracking.track(CepEventTracking.ENGAGEMENT_EVENTS)
+        CepEventTracking.track(
+            CepEventTracking.ENGAGEMENT_EVENTS,
+            properties = buildJsonObject { put("device_id", "stale") },
+            messageContext = buildJsonObject { put("device_id", "wrong") },
+        )
         val engagement = first.events.single() as TrackEvent
         assertEquals("mobile-id", engagement.deviceId())
         // Only the plugin rebind changed here. The disabled facade still has no installation.
         assertNull(engagement.properties["device_id"])
         assertNull(engagement.deviceToken())
 
-        val second = Collector("other")
-        HightouchPush.initialize(second.analytics, legacy)
-        for (override in listOf(DeviceIdOverride.Explicit("legacy-id"), DeviceIdOverride.Omit)) {
-            CepEventTracking.track(
-                name = CepEventTracking.PUSH_TOKEN_EVENTS,
-                properties = buildJsonObject {
-                    put("provider_event_type", "deleted")
-                    put("token", "cleanup-fcm")
-                    put("platform", "android")
-                },
-                messageContext = buildJsonObject { put("device_id", "wrong") },
-                bypassDataCollection = true,
-                analytics = first.analytics,
-                appId = "Original-Case",
-                deviceId = override,
-            )
-        }
-        assertTrue(second.events.isEmpty())
-        val cleanup = first.events.drop(1).filterIsInstance<TrackEvent>()
-        assertEquals(listOf("legacy-id", null), cleanup.map { it.properties["device_id"]?.jsonPrimitive?.content })
-        for (event in cleanup) {
-            assertEquals("deleted", event.properties["provider_event_type"]?.jsonPrimitive?.content)
-            assertEquals("cleanup-fcm", event.properties["token"]?.jsonPrimitive?.content)
-            assertEquals("Original-Case", event.properties["app_id"]?.jsonPrimitive?.content)
-            assertEquals("mobile-id", event.deviceId())
-            assertNull(event.deviceToken())
-        }
         id = null
         first.analytics.track("retired")
         assertNull(first.events.last().deviceId())
         assertNull(first.events.last().deviceToken())
-    }
-
-    @Test
-    fun `readExisting never mints or trusts a cached or damaged ID`() {
-        val store = DeviceIdStore(context)
-        val file = File(context.noBackupFilesDir, DeviceIdStore.FILE_NAME)
-        assertNull(store.readExisting())
-        assertFalse(file.exists())
-        val id = store.getOrCreate()
-        assertNotNull(id)
-        assertEquals(id, store.readExisting())
-        file.writeText("damaged")
-        assertNull(store.readExisting())
-        assertEquals("damaged", file.readText())
-        assertTrue(file.delete())
-        assertNull(store.readExisting())
-        assertFalse(file.exists())
     }
 
     @Test

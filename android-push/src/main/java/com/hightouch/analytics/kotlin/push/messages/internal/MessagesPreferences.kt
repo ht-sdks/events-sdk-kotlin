@@ -1,6 +1,5 @@
 package com.hightouch.analytics.kotlin.push.messages.internal
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
@@ -44,10 +43,6 @@ internal class MessagesPreferences(context: Context) {
     fun clear() {
         prefs.edit { clear() }
     }
-
-    /** Decommission cannot advance the durable removal phase until this write succeeds. */
-    @SuppressLint("UseKtx") // edit(commit = true) discards the Boolean result.
-    fun clearDurably(): Boolean = prefs.edit().clear().commit()
 
     companion object {
         const val FILE_NAME = "hightouch_messages_prefs"

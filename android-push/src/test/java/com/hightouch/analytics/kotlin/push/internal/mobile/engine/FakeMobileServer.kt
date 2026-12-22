@@ -30,7 +30,7 @@ internal class FakeMobileServer(
 ) : MobileTransport {
     enum class Policy { OFF, WARN, ENFORCE }
 
-    class Device(val credential: InstallationCredential, var token: String, var paused: Boolean) {
+    class Device(val credential: InstallationCredential, var token: String) {
         var seq = 1L
         var tokenVersion = 1L
         var linkVersion = 0L
@@ -62,8 +62,7 @@ internal class FakeMobileServer(
             link = newLink
             user = subject
             this.verified = verified
-            paused = true
-            if (newLink == null) choices.clear()
+            choices.clear()
             linkVersion++
             seq++
         }
@@ -84,9 +83,13 @@ internal class FakeMobileServer(
         val op get() = request.operation
         val key get() = request.idempotencyKey
         val deviceId get() = request.credential?.deviceId
-        val digest = MobileHash.sha256(
-            listOf(op, request.body, deviceId, request.linkVersion, request.cancelIntent).joinToString("\n"),
-        )
+        val digest = run {
+            // An omitted flag and explicit false are the same registration.
+            val body = if (op == REGISTER && fields.flag("startLinkIntent") == false) {
+                JsonObject(fields - "startLinkIntent")
+            } else fields
+            MobileHash.sha256(listOf(op, body, deviceId, request.linkVersion, request.cancelIntent).joinToString("\n"))
+        }
         var answer: MobileResponse? = null
         var delivered: MobileResponse? = null
         val release = CompletableDeferred<Unit>()
@@ -205,7 +208,7 @@ internal class FakeMobileServer(
         }
         val token = fields.text("token")
         val owner = devices.values.firstOrNull { !it.revoked && it.token == token && it !== existing }
-        val device = existing ?: Device(credential, checkNotNull(token), fields.flag("startPaused") == true)
+        val device = existing ?: Device(credential, checkNotNull(token))
         if ((request.linkVersion ?: fields.version("expectedLinkVersion") ?: device.linkVersion) != device.linkVersion) {
             return failure(409, "stale_link")
         }
@@ -215,8 +218,10 @@ internal class FakeMobileServer(
                 if (existing != null) return failure(409, "device_occupied")
                 if (owner != null) {
                     owner.revoked = true
-                    device.paused = true
+                    device.provider = owner.provider
                 }
+                // Registration creates the intent at version zero; it is not a separate hold.
+                if (fields.flag("startLinkIntent") == true) device.intent = checkNotNull(key)
                 devices[id] = device
             }
             TOKEN -> {
@@ -251,7 +256,7 @@ internal class FakeMobileServer(
             }
             WIPE -> device.revoked = true
             GUEST_READ, GUEST_UPDATE -> {
-                if (device.state != "guest") return failure(409, "guest_unavailable")
+                if (device.state != "guest") return failure(409, "stale_link")
                 return consent(device, true, null)
             }
             else -> error("Unexpected operation $op")
@@ -270,17 +275,17 @@ internal class FakeMobileServer(
             return success("accepted", buildJsonObject { put("consentVersion", choice.version) }, warning)
         }
         val status = fields.text("consentStatus")
+        val unchanged = status == null || status == choice.status
         if (status != null) {
             if (fields.text("expectedConsentVersion") != choice.version) return failure(409, "stale_consent")
             choice.change(status)
             if (!verified) return success("accepted", JsonObject(emptyMap()), warning)
         }
-        return success(if (status == null) "unchanged" else "applied", buildJsonObject {
+        return success(if (unchanged) "unchanged" else "applied", buildJsonObject {
             put("topicId", topic)
             put("consentVersion", choice.version)
             put("consentStatus", choice.status)
             put("source", if (choice.writes == 0) "default" else "explicit")
-            if (device != null) put("guestPaused", device.paused && choice.writes == 0)
         })
     }
 
@@ -292,7 +297,6 @@ internal class FakeMobileServer(
             put("stateSeq", device.seq)
             put("linkState", device.state)
             put("providerStatus", device.provider)
-            put("guestPaused", device.paused)
             put("linkVerified", device.verified)
             device.intent?.let { put("intentRequestId", it) }
             device.link?.let { put("linkRequestId", it) }

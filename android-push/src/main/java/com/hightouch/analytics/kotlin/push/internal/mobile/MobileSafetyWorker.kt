@@ -41,7 +41,7 @@ internal class MobileSafetyWorker(context: Context, params: WorkerParameters) : 
                 }
             }
         }
-        // A new barrier may have arrived while the previous one was resolving.
+        // The host may have requested a wipe while an unlink was completing.
         val latest = state?.invoke() ?: return uninitialized()
         return if (latest.enabled && latest.pending) Result.retry() else Result.success()
     }
@@ -61,10 +61,7 @@ internal class MobileSafetyWorker(context: Context, params: WorkerParameters) : 
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
 
-        /**
-         * Called on the engine thread. The binding records the outcome and reports failure once.
-         * Never cancel by name when the barrier clears.
-         */
+        /** Replace only for a new host request. Resuming must preserve a worker's backoff. */
         fun enqueue(context: Context, replace: Boolean, onResult: (Boolean) -> Unit) {
             try {
                 val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP

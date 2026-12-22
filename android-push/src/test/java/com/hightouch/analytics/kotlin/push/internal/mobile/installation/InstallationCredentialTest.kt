@@ -29,7 +29,7 @@ class InstallationCredentialTest {
     }
 
     @Test
-    fun invalidCredentialIsLostButFutureSchemaIsPreserved() {
+    fun invalidPlaintextIsLost() {
         val text = original.plaintext().decodeToString()
         val encoded = Base64Url.encode(original.secret)
         for (invalid in listOf(
@@ -38,49 +38,34 @@ class InstallationCredentialTest {
             text.replace(encoded, "$encoded="), text.replace(encoded, "x".repeat(43)),
             text.replace(encoded, encoded.dropLast(1)), text.replace(":\"generation\"", ":\"\""),
         )) {
-            assertEquals(CredentialResult.Lost(LostReason.BLOB_CORRUPT), InstallationCredential.parse(invalid.encodeToByteArray()))
+            assertEquals(CredentialResult.Lost, InstallationCredential.parse(invalid.encodeToByteArray()))
         }
-        assertEquals(
-            CredentialResult.Inaccessible(InaccessibleReason.FUTURE_VERSION),
-            InstallationCredential.parse("""{"v":2}""".encodeToByteArray()),
-        )
-    }
-
-    @Test
-    fun orphanCleanupCannotInvalidateAFreshInstallation() {
-        val absent = aliasDeletionFailure(CredentialResult.Lost(LostReason.KEY_ABSENT))
-        assertEquals(CredentialResult.NotFound, absent)
-        assertEquals(InstallationResolver.Action.MINT, InstallationResolver.resolve(ReadResult.Missing, absent))
-
-        val invalidated = aliasDeletionFailure(CredentialResult.Lost(LostReason.KEY_INVALIDATED))
-        assertEquals(CredentialResult.Inaccessible(InaccessibleReason.KEYSTORE_ERROR), invalidated)
-        assertEquals(InstallationResolver.Action.UNAVAILABLE, InstallationResolver.resolve(ReadResult.Missing, invalidated))
-        val transient = CredentialResult.Inaccessible(InaccessibleReason.TRANSIENT)
-        assertEquals(transient, aliasDeletionFailure(transient))
     }
 
     @Test
     fun lockedStorageIsNeverTouchedAndFailedReadsDoNotDeleteBlobs(@TempDir root: File) {
         var unlocked = false
         var calls = 0
-        val files = AndroidDurableFiles(root, { calls++; it.exists() }, {})
+        val files = AndroidDurableFiles(root.canonicalFile) { calls++; it.exists() }
         val store = KeystoreInstallationStore(files, "env") { unlocked }
-        assertEquals(CredentialResult.Inaccessible(InaccessibleReason.USER_LOCKED), store.read())
+        assertEquals(CredentialResult.Inaccessible, store.read())
         assertFalse(store.write(original))
         assertFalse(store.delete())
         assertEquals(0, calls)
         unlocked = true
         val path = "env/credential.bin"
         files.mkdir(path)
-        assertEquals(CredentialResult.Inaccessible(InaccessibleReason.BLOB_IO), store.read())
+        assertEquals(CredentialResult.Inaccessible, store.read())
         assertFalse(store.write(original))
         assertTrue(files.list(path) is ReadResult.Ok)
         assertTrue(files.delete(path))
         files.replace(path, byteArrayOf(1, 11))
-        assertEquals(CredentialResult.Lost(LostReason.BLOB_CORRUPT), store.read())
+        assertEquals(CredentialResult.Lost, store.read())
+        assertFalse(store.write(original))
+        assertTrue(files.read(path) is ReadResult.Ok)
         for (version in listOf(2, 0x80, 0xff)) {
             files.replace(path, byteArrayOf(version.toByte(), 12))
-            assertEquals(CredentialResult.Inaccessible(InaccessibleReason.FUTURE_VERSION), store.read())
+            assertEquals(CredentialResult.Inaccessible, store.read())
             assertFalse(store.write(original))
         }
     }

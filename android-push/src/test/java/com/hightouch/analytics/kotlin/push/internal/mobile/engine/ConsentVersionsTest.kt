@@ -1,13 +1,11 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.engine
 
-import com.hightouch.analytics.kotlin.push.HightouchPushConsentVersion as Version
-import com.hightouch.analytics.kotlin.push.HightouchPushConsentVersionReason as Reason
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult as Result
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus as Status
 import com.hightouch.analytics.kotlin.push.HightouchPushUnavailableReason as Unavailable
+import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileResponse
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
 class ConsentVersionsTest {
@@ -54,62 +52,31 @@ class ConsentVersionsTest {
     }
 
     @Test
-    fun sdkVersionsBindExactSubjectTopicAndEpoch() = runTest {
+    fun guestHandleCannotCrossIdentityEpochs() = runTest {
         val f = ConsentFixture(this)
-        val versions = ConsentVersions(f.clock)
-        val s = f.state
-        val slot = versions.slot(s, "P", f.topic)
-        val profile = versions.issue("raw", s, slot)
-        val guest = versions.slot(s, null, f.topic)
-        val guestHandle = versions.issue("raw", s, guest)
-        assertEquals(Reason.MISSING, versions.check(null, s, slot))
-        assertEquals(Reason.MISMATCHED, versions.check(profile, s, guest))
-        assertEquals(Reason.MISMATCHED, versions.check(profile, s, versions.slot(s, "p", f.topic)))
-        assertEquals(Reason.MISMATCHED, versions.check(profile, s, versions.slot(s, "P", "another")))
-        assertEquals(Reason.INVALIDATED, versions.check(profile, s.copy(sessionId = "new"), slot))
-        assertEquals(Reason.INVALIDATED, versions.check(profile, s.copy(identityEpoch = 3), slot))
-        assertEquals(Reason.INVALIDATED, versions.check(guestHandle, s.copy(identityEpoch = 4), guest))
-        assertEquals(Reason.INVALIDATED, versions.check(guestHandle, s.copy(guestLinkVersion = 0), guest))
-        assertEquals(Reason.INVALIDATED, versions.check(guestHandle, s.copy(installationGeneration = "other"), guest))
-        assertNull(versions.check(profile, s, slot))
-        assertNull(versions.check(guestHandle, s, guest))
-        val second = versions.issue("raw", s, slot)
-        assertNull(versions.check(second, s, slot, start = true))
-        assertEquals(Reason.INVALIDATED, versions.check(profile, s, slot))
-        assertNull(versions.check(second, s, slot))
-        versions.consume(second)
-        assertEquals(Reason.ALREADY_USED, versions.check(second, s, slot))
+        val version = (f.consent.getGuestSubscription(f.topic) as Result.Loaded).subscription.version
+        f.state = f.state.copy(identityEpoch = 3)
+        assertEquals(Result.Superseded, f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, version))
+        assertEquals(1, f.requests.size)
     }
 
     @Test
-    fun externalBoundByIdentityAtFirstUseEvenAcrossEngines() = runTest {
-        val f = ConsentFixture(this)
-        val versions = ConsentVersions(f.clock)
-        val slot = versions.slot(f.state, "P", f.topic)
-        val external = Version.fromExternal("raw")
-        assertEquals(Reason.MISMATCHED, versions.check(external, f.state, versions.slot(f.state, null, f.topic)))
-        assertNull(versions.check(external, f.state, slot))
-        val other = versions.slot(f.state, "Q", f.topic)
-        assertEquals(Reason.MISMATCHED, versions.check(external, f.state, other))
-        assertNull(versions.check(Version.fromExternal("raw"), f.state, other))
-        versions.consume(external)
-        assertEquals(Reason.ALREADY_USED, versions.check(external, f.state, slot))
-        assertEquals(Reason.MISMATCHED, versions.check(external, f.state, other))
-        val next = ConsentVersions(f.clock)
-        assertEquals(Reason.INVALIDATED, next.check(external, f.state, next.slot(f.state, "P", f.topic)))
+    fun preparedHandleCannotCrossSessionsEvenForSameUser() = runTest {
+        val f = ConsentFixture(this).apply { session() }
+        val version = (f.consent.prepareSubscriptionUpdate("U", f.topic) as Result.Prepared).version
+        f.state = f.state.copy(sessionId = "again")
+        assertEquals(Result.Superseded, f.consent.updateSubscription("U", f.topic, Status.UNSUBSCRIBED, version))
+        assertEquals(1, f.requests.size)
+        assertEquals(1, f.callbacks.size)
     }
 
     @Test
-    fun ageLifetimeAndUnknownAgeFailClosed() = runTest {
+    fun serverDecidesVersionExpiryEvenIfLocalClockJumps() = runTest {
         val f = ConsentFixture(this)
-        val versions = ConsentVersions(f.clock)
-        val slot = versions.slot(f.state, "P", f.topic)
-        val version = versions.issue("raw", f.state, slot)
-        f.now = f.now.copy(wall = 1, elapsed = f.now.elapsed + 86_399_999)
-        assertNull(versions.check(version, f.state, slot))
-        f.now = f.now.copy(elapsed = f.now.elapsed + 1)
-        assertEquals(Reason.EXPIRED, versions.check(version, f.state, slot))
-        f.now = f.now.copy(boot = 2)
-        assertEquals(Reason.EXPIRED, versions.check(version, f.state, slot))
+        val version = (f.consent.getSubscription("P", f.topic) as Result.Loaded).subscription.version
+        f.now += 86_400_000L
+        f.respond = { MobileResponse(409, "stale_consent") }
+        assertEquals(Result.StaleConsent, f.consent.updateSubscription("P", f.topic, Status.SUBSCRIBED, version))
+        assertEquals(2, f.requests.size)
     }
 }

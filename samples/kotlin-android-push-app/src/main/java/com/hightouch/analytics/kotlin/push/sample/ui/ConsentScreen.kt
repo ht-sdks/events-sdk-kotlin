@@ -18,10 +18,7 @@ import kotlinx.coroutines.launch
 private class Shown(val value: String, val version: HightouchPushConsentVersion)
 private class Write(val choice: StatusChoice, val version: HightouchPushConsentVersion)
 
-private fun HightouchPushSubscription.shown(): Shown {
-    val pause = guestPaused?.let { ", guest paused: $it" }.orEmpty()
-    return Shown("$status ($source)$pause", version)
-}
+private fun HightouchPushSubscription.shown() = Shown("$status ($source)", version)
 
 @Composable
 fun ConsentScreen(onResult: (String) -> Unit, onBack: () -> Unit) {

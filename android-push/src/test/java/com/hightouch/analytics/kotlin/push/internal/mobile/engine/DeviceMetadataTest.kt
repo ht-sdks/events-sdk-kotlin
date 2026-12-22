@@ -1,5 +1,6 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.engine
 
+import com.hightouch.analytics.kotlin.push.internal.mobile.DeviceMetadata
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileHash
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.jupiter.api.Assertions.assertEquals

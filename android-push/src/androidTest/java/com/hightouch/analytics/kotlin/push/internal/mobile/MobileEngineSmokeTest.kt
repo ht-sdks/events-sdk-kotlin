@@ -5,17 +5,11 @@ import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hightouch.analytics.kotlin.push.HightouchPushLinkState
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileApiClient
-import com.hightouch.analytics.kotlin.push.internal.mobile.engine.DeviceMetadata
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.MobileSyncEngine
+import com.hightouch.analytics.kotlin.push.internal.mobile.engine.State
+import com.hightouch.analytics.kotlin.push.internal.mobile.installation.CredentialResult
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.KeystoreInstallationStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.IntentStore
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileIntent
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileRecord
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileRecordStore
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileState
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.Phase
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
 import java.io.File
 import java.net.InetAddress
 import java.net.Proxy
@@ -38,6 +32,7 @@ import okhttp3.tls.HeldCertificate
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -72,12 +67,10 @@ class MobileEngineSmokeTest {
         val store = KeystoreInstallationStore(files, env.key, MobilePlatform(context)::unlocked)
         try {
             assertTrue(files.mkdir(env.key))
-            val intent = MobileIntent(env)
-            assertTrue(IntentStore(files, env.key).write(intent))
             Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { dispatcher ->
                 val engine = MobileSyncEngine(
-                    host(), files, store, MobileApiClient(client), AndroidMobileClock(context),
-                    dispatcher, UUID.randomUUID().toString(), 1, MobileState(intent, MobileRecord(env)),
+                    host(), files, store, MobileApiClient(client), System::currentTimeMillis,
+                    dispatcher, State.read(files, env),
                 )
                 try {
                     engine.start()
@@ -86,17 +79,21 @@ class MobileEngineSmokeTest {
                     assertEquals("/v1/mobile/devices", request.path)
                     assertEquals(env.appId, request.getHeader("X-Hightouch-App-Id"))
                     assertNotNull(request.getHeader("X-Hightouch-Device-Secret"))
+                    assertNotNull(request.getHeader("Idempotency-Key"))
                     val body = JSONObject(request.body.clone().readUtf8())
                     assertEquals("fixture-token", body.getString("token"))
-                    runBlocking {
+                    runBlocking(dispatcher) {
                         withTimeout(15_000) {
-                            while (engine.state.linkState != HightouchPushLinkState.Guest) delay(25)
+                            while (engine.state.server == null) delay(25)
                         }
                     }
-                    val persisted = (MobileRecordStore(files, env.key).read() as ReadResult.Ok).value
-                    assertEquals(Phase.CONFIRMED, persisted.phase)
+                    val persisted = State.read(files, env)
+                    assertEquals(HightouchPushLinkState.Guest, persisted.linkState)
                     assertEquals(body.getString("deviceId"), persisted.deviceId)
-                    assertEquals(1L, persisted.ack?.tokenVersion)
+                    assertEquals(1L, persisted.server?.tokenVersion)
+                    assertEquals(MobileHash.sha256("fixture-token"), persisted.ack?.token)
+                    assertNull(persisted.inFlight)
+                    assertEquals(persisted.deviceId, (store.read() as CredentialResult.Found).credential.deviceId)
                 } finally {
                     engine.close()
                 }
@@ -114,7 +111,6 @@ class MobileEngineSmokeTest {
         enabled = { true }, collection = { true }, metadata = { DeviceMetadata.current(context) },
         heartbeatMillis = 86_400_000, auth = null, post = { it() }, report = {},
         saveToken = {}, fetch = { it("fixture-token") }, enqueue = {}, fenceChanged = {},
-        routeMatches = { false }, cleanup = { _, _ -> }, remove = { _, _ -> false },
     )
 
     private class RegistrationDispatcher : Dispatcher() {
@@ -126,7 +122,7 @@ class MobileEngineSmokeTest {
                 """{"requestId":"outer","outcome":"applied","data":{
                     "deviceId":"$device","linkState":"guest","providerStatus":"active",
                     "linkVersion":0,"tokenVersion":1,"stateSeq":1,"linkVerified":false,
-                    "guestPaused":false,"requestId":"$key","outcome":"applied"}}""",
+                    "requestId":"$key","outcome":"applied"}}""",
             )
         }
     }

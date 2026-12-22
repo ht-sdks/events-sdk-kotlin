@@ -3,17 +3,6 @@ package com.hightouch.analytics.kotlin.push.messages
 import com.hightouch.analytics.kotlin.push.HightouchPush
 import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
-import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.Ack
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileIntent
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileRecord
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.MobileState
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.Phase
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.Snapshot
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.TokenObservation
-import com.hightouch.analytics.kotlin.push.messages.internal.MessageConsumptionLog
-import com.hightouch.analytics.kotlin.push.messages.internal.MessageDismissalLog
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageOwner
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageStore
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageStoreLocation
@@ -108,33 +97,23 @@ class MobileMessagesFacadeTest {
     }
 
     @Test
-    fun fenceNeedsActiveProviderAndTokenVersion() {
-        val env = MobileEnvironment("app", "https://api.hightouch.com/v1/mobile")
-        val intent = MobileIntent(env).identify("bob")
-        val session = checkNotNull(intent.session)
-        val observed = TokenObservation("observed", true, 1, "launch", 1, 0)
-        val ack = Ack(observed.hash, "rved", "metadata", 1, Stamp(0, 0, 1))
-        val snapshot = Snapshot("device", "linked", 1, 1, 2, "active", false, true, linkRequestId = "link")
-        val record = MobileRecord(
-            env, session = session, linkedSession = session.id, deviceId = "device", generation = "g",
-            phase = Phase.CONFIRMED, observed = observed, ack = ack, snapshot = snapshot,
+    fun mobileSyncRequiresUserTokenAndFenceTogether() {
+        val store = initialize()
+        store.seed(listOf(makeMessage("cached")), bob)
+        val incomplete = listOf(
+            MobileInboxScope(null, "observed", "fence"),
+            MobileInboxScope("bob", fence = "fence"),
+            MobileInboxScope("bob", "", "fence"),
+            MobileInboxScope("bob", "observed"),
+            MobileInboxScope("bob", "observed", ""),
         )
-        val fence = checkNotNull(MobileState(intent, record).inboxFence)
-        for (invalid in listOf(
-            record.copy(phase = Phase.UNCONFIRMED),
-            record.copy(linkedSession = "old"),
-            record.copy(snapshot = snapshot.copy(providerStatus = "unregistered")),
-            record.copy(snapshot = snapshot.copy(tokenVersion = 2)),
-            record.copy(observed = observed.copy(token = "rotated")),
-            record.copy(ack = null),
-        )) {
-            assertNull(MobileState(intent, invalid).inboxFence)
+        for (scope in incomplete) {
+            view = scope
+            assertEquals(HightouchSyncOutcome.Unchanged, sync())
         }
-        assertNull(MobileState(intent.leaving(), record).inboxFence)
-        assertNull(MobileState(intent.logout(), record).inboxFence)
-        assertNull(MobileState(intent.wipe(), record).inboxFence)
-        val rotated = record.copy(ack = ack.copy(tokenVersion = 2), snapshot = snapshot.copy(tokenVersion = 2))
-        assertTrue(fence != checkNotNull(MobileState(intent, rotated).inboxFence))
+        assertEquals(0, transport.requestCount)
+        assertEquals(1, store.totalCount())
+        assertEquals(0L, MessagesPreferences(appContext()).lastSyncedAtMillis)
     }
 
     @Test
@@ -205,34 +184,16 @@ class MobileMessagesFacadeTest {
     }
 
     @Test
-    fun decommission_clearsMessagesCacheAndPrefs() {
+    fun tearDown_hidesCachedMessagesAndIgnoresFenceChanges() {
         val store = initialize()
-        store.seed(listOf(makeMessage("first")), alice)
-        store.seed(listOf(makeMessage("second")), bob)
-        val prefs = MessagesPreferences(appContext())
-        MessageConsumptionLog(prefs).record("consumed", alice)
-        MessageDismissalLog(prefs).record(listOf("dismissed"), bob)
-        prefs.stampSync(bob, 123L)
+        store.seed(listOf(makeMessage("cached")), bob)
+        assertEquals(1, HightouchMessages.messageCount())
         HightouchMessages.tearDown()
-        assertTrue(HightouchMessages.clearLocalState(appContext()))
-        assertEquals(0, store.totalCount())
-        assertNull(prefs.consumedJson)
-        assertNull(prefs.dismissedJson)
-        assertNull(prefs.lastSyncedOwner)
-        assertEquals(0L, prefs.lastSyncedAtMillis)
-    }
-
-    @Test
-    fun decommission_alsoPurgesClosedDatabaseWithoutMessagesConfiguration() {
-        HightouchMessages.testStoreLocation = null
-        val previous = MessageStore(appContext())
-        try {
-            previous.seed(listOf(makeMessage("old-workspace")), alice)
-        } finally {
-            previous.close()
-        }
-        assertTrue(HightouchMessages.clearLocalState(appContext()))
+        HightouchMessages.mobileFenceDidChange()
         assertFalse(HightouchMessages.isInitialized)
-        assertEquals(0, initialize().totalCount())
+        assertEquals(0, HightouchMessages.messageCount())
+        assertEquals(HightouchSyncOutcome.Unchanged, sync())
+        assertEquals(0, transport.requestCount)
+        assertEquals(1, store.totalCount())
     }
 }

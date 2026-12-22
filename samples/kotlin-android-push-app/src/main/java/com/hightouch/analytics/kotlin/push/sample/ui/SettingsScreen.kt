@@ -31,8 +31,9 @@ fun SettingsScreen(
         Input("settings.appId", "Android app ID", appId) { appId = it }
         Input("settings.apiHost", "Events API host (optional)", apiHost) { apiHost = it }
         Text(
-            "Use aws-us-east-1 or aws-us-east-2. Leave both Mobile fields blank for legacy push. " +
-                "Changing environments retires the previous Mobile installation.",
+            "For a mobile_api app, use aws-us-east-1 or aws-us-east-2. For a legacy app, " +
+                "leave both Mobile fields blank. Changing environments requests deletion " +
+                "of the previous Mobile installation in the background.",
             Modifier.testTag("settings.mobileHelp"),
         )
         Input("settings.mobileRegion", "Mobile region", region) { region = it }

@@ -18,20 +18,17 @@ import com.hightouch.analytics.kotlin.push.fcm.HightouchFirebaseMessagingService
 import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
-import com.hightouch.analytics.kotlin.push.internal.mobile.MobileIndexStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileSafetyWorker
-import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileApiClient
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation
+import com.hightouch.analytics.kotlin.push.internal.mobile.engine.State
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.CrashPoints
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.FakeMobileServer
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.FakeMobileServer.Companion.jwt
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.FakeInstallationStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.KeystoreInstallationStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.IntentStore
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
-import com.hightouch.analytics.kotlin.push.internal.mobile.state.WriteResult
 import com.hightouch.analytics.kotlin.push.messages.awaitMain
 import io.mockk.coEvery
 import io.mockk.every
@@ -67,7 +64,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowApplication
 
-/** Keep the real binding, journals, engine thread and main poster; replace only platform I/O. */
+/** Keep the real binding, state file, engine thread and main poster; replace only platform I/O. */
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [33])
 class MobilePushEngineFacadeTest {
@@ -82,7 +79,7 @@ class MobilePushEngineFacadeTest {
         sends.add(Thread.currentThread())
     }
     private val key = MobileEnvironment.from(config())!!.key
-    private val intent get() = (IntentStore(files, key).read() as ReadResult.Ok).value
+    private val disk get() = State.read(files, MobileEnvironment.from(config())!!)
 
     private fun config(handler: HightouchPushAuthHandler? = null) =
         HightouchPushConfig.Builder("aaaaaaaa-1111-4111-8111-111111111111", HightouchMobileRegion.AWS_US_EAST_1)
@@ -100,15 +97,12 @@ class MobilePushEngineFacadeTest {
         every { configuration.writeKey } returns "facade-test"
 
         // Robolectric has no Android Keystore and does not implement stat(ENOENT) or fsync(dir).
-        files = AndroidDurableFiles(temp.root, File::exists, {})
+        files = AndroidDurableFiles(temp.root, File::exists)
         mockkConstructor(AndroidDurableFiles::class, KeystoreInstallationStore::class, MobileApiClient::class)
         every { anyConstructed<AndroidDurableFiles>().read(any()) } answers { files.read(firstArg()) }
         every { anyConstructed<AndroidDurableFiles>().list(any()) } answers { files.list(firstArg()) }
         every { anyConstructed<AndroidDurableFiles>().mkdir(any()) } answers { files.mkdir(firstArg()) }
         every { anyConstructed<AndroidDurableFiles>().delete(any()) } answers { files.delete(firstArg()) }
-        every { anyConstructed<AndroidDurableFiles>().rename(any(), any()) } answers {
-            files.rename(firstArg(), secondArg())
-        }
         every { anyConstructed<AndroidDurableFiles>().replace(any(), any()) } answers {
             writes.add(firstArg<String>() to Thread.currentThread())
             files.replace(firstArg(), secondArg())
@@ -143,7 +137,7 @@ class MobilePushEngineFacadeTest {
             writes.clear()
             runBlocking {
                 val waiter = async(start = CoroutineStart.UNDISPATCHED) { HightouchPush.identify("A", jwt("A")) }
-                assertEquals("A", intent.session?.userId)
+                assertEquals("A", disk.user)
                 assertEquals("A", HightouchPush.userId)
                 assertFalse(waiter.isCompleted)
                 waiter.cancel()
@@ -154,7 +148,7 @@ class MobilePushEngineFacadeTest {
                     // The engine's own deferred is not a child of the caller.
                 }
             }
-            assertEquals(listOf("$key/intent.json" to Thread.currentThread()), writes.toList())
+            assertEquals(listOf("$key/state.json" to Thread.currentThread()), writes.toList())
         } finally {
             release.countDown()
         }
@@ -173,8 +167,9 @@ class MobilePushEngineFacadeTest {
         HightouchPush.wipeData()
         assertTrue(awaitMain { HightouchPush.dataDeletionStatus == Deletion.Confirmed })
         val callerWrites = writes.filter { it.second === Thread.currentThread() }.map { it.first }
-        assertEquals(List(3) { "$key/intent.json" }, callerWrites)
-        assertTrue(writes.any { it.first.endsWith("/record.json") })
+        assertTrue(callerWrites.isNotEmpty())
+        assertTrue(writes.all { it.first == "$key/state.json" })
+        assertTrue(disk.collectionOff)
         assertNull(HightouchPush.userId)
         assertFalse(HightouchPush.isDataCollectionEnabled)
     }
@@ -203,7 +198,7 @@ class MobilePushEngineFacadeTest {
                 assertTrue(updated is Subscription.Saved)
                 assertEquals(Identify.Linked(true), HightouchPush.identify(who, jwt))
                 assertSame(caller, Thread.currentThread())
-                assertEquals(Identify.Linked(true), HightouchPush.identify(who, emptyJsonObject, null))
+                assertEquals(Identify.ReusedLink, HightouchPush.identify(who, emptyJsonObject, null))
                 assertSame(caller, Thread.currentThread())
             }
         }
@@ -223,7 +218,7 @@ class MobilePushEngineFacadeTest {
             HightouchPush.updateGuestSubscription(TOPIC, UNSUBSCRIBED, null, ::receive)
         }
         assertTrue(awaitMain { results.size == 7 })
-        assertEquals(2, results.count { it == Identify.Linked(true) })
+        assertEquals(2, results.count { it == Identify.ReusedLink })
         assertEquals(2, results.count { it === Subscription.NotGuest })
         assertTrue(results.any { it is Subscription.Prepared })
         assertTrue(results.any { it is Subscription.Loaded })
@@ -232,9 +227,11 @@ class MobilePushEngineFacadeTest {
     }
 
     @Test
-    fun `cached wakes do not register and a legacy hold suppresses registration and disable`() {
+    fun `cached token and Analytics identity do not seed a new app`() {
+        every { analytics.userId() } returns "prior-user"
         PushPreferences(context).token = "cached"
         HightouchPush.initialize(analytics, config())
+        assertNull(HightouchPush.userId)
         HightouchPush.refreshNotificationPermission()
         HightouchPush.setDataCollectionEnabled(false)
         HightouchPush.identify("A")
@@ -246,14 +243,10 @@ class MobilePushEngineFacadeTest {
         assertTrue(awaitMain { HightouchPush.linkState == HightouchPushLinkState.Linked("A", true) })
         HightouchPush.register("rotated")
         assertTrue(awaitMain { HightouchPush.mobileBinding?.diagnostics?.get("tokenVersion") == "2" })
-        every { analytics.enabled } returns false
         HightouchPush.initialize(analytics, HightouchPushConfig.Builder("legacy").build())
-        assertTrue(HightouchPush.mobileBinding!!.holdLegacy)
-        HightouchPush.register("another")
-        HightouchPush.identify("B")
-        HightouchPush.logout()
-        HightouchPush.wipeData()
-        verify(exactly = 0) { analytics.track(allAny<String>()) }
+        assertTrue(awaitMain { disk.deletionStatus == Deletion.Confirmed })
+        assertEquals(1, server.calls(Operation.WIPE).size)
+        assertFalse(disk.collectionOff)
     }
 
     @Test
@@ -362,96 +355,38 @@ class MobilePushEngineFacadeTest {
     }
 
     @Test
-    fun `unreadable removal preserves a concurrent wipe and emits a single reset`() {
-        files.mkdir(key)
-        files.replace("$key/intent.json", "corrupt".encodeToByteArray())
-        files.replace("$key/credential.bin", byteArrayOf(1))
-        every { anyConstructed<KeystoreInstallationStore>().delete() } answers {
-            store.delete() && files.delete("$key/credential.bin")
-        }
-        val deleting = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        store.before = {
-            if (it == FakeInstallationStore.Step.DELETE_BLOB) {
-                deleting.countDown()
-                check(release.await(10, TimeUnit.SECONDS))
-            }
-        }
-        val resets = mutableListOf<HightouchPushInstallationResetReason>()
-        val handler = object : HightouchPushAuthHandler {
-            override fun onInstallationReset(reason: HightouchPushInstallationResetReason) { resets += reason }
-        }
-        try {
-            HightouchPush.initialize(analytics, config(handler))
-            assertTrue(deleting.await(5, TimeUnit.SECONDS))
-            assertTrue(MobileSafetyWorker.state!!.invoke().pending)
-            HightouchPush.wipeData()
-        } finally {
-            release.countDown()
-        }
-        assertTrue(awaitMain {
-            resets.isNotEmpty() && !MobileSafetyWorker.state!!.invoke().pending &&
-                HightouchPush.dataDeletionStatus == Deletion.Failed("state_unreadable")
-        })
-        assertEquals(listOf(HightouchPushInstallationResetReason.CREDENTIAL_LOST), resets)
-        assertTrue(intent.collectionOffRevision > 0)
-        assertFalse(HightouchPush.isDataCollectionEnabled)
-        assertTrue(sends.isEmpty())
-    }
-
-    @Test
-    fun `storage retries serialize with worker wake and a failed handoff blocks installation work`() {
-        val index = MobileIndexStore(files)
-        assertTrue(index.recordDecommission(key, "confirmed", Stamp(1, 1, 1), true))
-        every { anyConstructed<AndroidDurableFiles>().read("index.json") } returns ReadResult.Inaccessible
+    fun `re-enable drains a persisted logout and wipe and clears the listener on close`() {
+        var resume: (() -> Unit)? = null
+        every { analytics.setPushResumeListener(any()) } answers { resume = firstArg() }
         HightouchPush.initialize(analytics, config())
-        val safety = checkNotNull(MobileSafetyWorker.state)
-        assertTrue(safety().pending)
-        every { anyConstructed<AndroidDurableFiles>().read("index.json") } answers { files.read("index.json") }
-        val failed = CountDownLatch(1)
-        every { anyConstructed<AndroidDurableFiles>().replace("$key/record.json", any()) } answers {
-            failed.countDown()
-            WriteResult.Failed
+        HightouchPush.register("token")
+        assertTrue(awaitMain { HightouchPush.linkState == HightouchPushLinkState.Guest })
+        for (op in listOf(Operation.UNLINK, Operation.WIPE)) {
+            runBlocking { assertEquals(Identify.Linked(true), HightouchPush.identify("A", jwt("A"))) }
+            every { analytics.enabled } returns false
+            if (op == Operation.WIPE) HightouchPush.wipeData() else HightouchPush.logout()
+            assertTrue(if (op == Operation.WIPE) disk.wipe else disk.unlinking)
+            assertTrue(checkNotNull(MobileSafetyWorker.state).invoke().pending)
+            assertTrue(server.calls(op).isEmpty())
+            every { analytics.enabled } returns true
+            checkNotNull(resume).invoke()
+            assertTrue(awaitMain { !checkNotNull(MobileSafetyWorker.state).invoke().pending })
+            assertEquals(1, server.calls(op).size)
         }
-        val binding = checkNotNull(HightouchPush.mobileBinding)
-        runBlocking {
-            val worker = async(Dispatchers.Default) { safety().wake() }
-            binding.foreground()
-            worker.await()
-        }
-        assertTrue(failed.await(5, TimeUnit.SECONDS))
-        assertTrue(safety().pending)
-        assertTrue(store.calls.isEmpty())
-        assertTrue((index.read() as ReadResult.Ok).value.lastDecommission!!.hostWipeRequested)
-        every { anyConstructed<AndroidDurableFiles>().replace("$key/record.json", any()) } answers {
-            files.replace(firstArg(), secondArg())
-        }
-        binding.wake()
-        assertTrue(awaitMain { !safety().pending && binding.diagnostics["credential"] == "not_found" })
-        assertFalse((index.read() as ReadResult.Ok).value.lastDecommission!!.hostWipeRequested)
-        assertEquals(Deletion.Confirmed, HightouchPush.dataDeletionStatus)
-        assertEquals(1, store.calls.count { it.first == FakeInstallationStore.Step.READ })
+        HightouchPush.resetForTesting()
+        assertNull(resume)
     }
 
     @Test
-    fun `unreadable and future journals still allow local identity changes and reset`() {
-        files.mkdir(key)
-        for (path in listOf("intent.json", "record.json")) {
-            for (failure in listOf(ReadResult.Inaccessible, ReadResult.FutureVersion)) {
-                every { anyConstructed<AndroidDurableFiles>().read("$key/$path") } returns failure
-                HightouchPush.initialize(analytics, config())
-                val result = runBlocking { HightouchPush.identify("A", null) }
-                assertEquals(Identify.Unavailable(Reason.CREDENTIAL_STORAGE), result)
-                assertEquals("A", HightouchPush.userId)
-                HightouchPush.logout()
-                assertNull(HightouchPush.userId)
-                HightouchPush.identify("B")
-                HightouchPush.wipeData()
-                assertNull(HightouchPush.userId)
-                assertFalse(HightouchPush.isDataCollectionEnabled)
-                every { anyConstructed<AndroidDurableFiles>().read("$key/$path") } returns ReadResult.Missing
-            }
-        }
+    fun `inaccessible storage does not open a second installation`() {
+        every { anyConstructed<AndroidDurableFiles>().read("$key/state.json") } returns ReadResult.Inaccessible
+        HightouchPush.initialize(analytics, config())
+        val result = runBlocking { HightouchPush.identify("A", null) }
+        assertEquals(Identify.Unavailable(Reason.CREDENTIAL_STORAGE), result)
+        HightouchPush.logout()
+        HightouchPush.wipeData()
+        assertNull(HightouchPush.userId)
+        assertFalse(HightouchPush.isDataCollectionEnabled)
         assertTrue(store.calls.isEmpty())
         assertTrue(sends.isEmpty())
     }

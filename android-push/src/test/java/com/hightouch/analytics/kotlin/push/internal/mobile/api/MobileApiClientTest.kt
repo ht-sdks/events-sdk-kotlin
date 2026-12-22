@@ -2,7 +2,6 @@ package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
-import com.hightouch.analytics.kotlin.push.internal.mobile.Stamp
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -101,7 +100,7 @@ internal class MobileApiClientTest {
 
     private fun request(operation: Operation, env: MobileEnvironment = environment): MobileRequest {
         val body = when (operation) {
-            Operation.REGISTER -> MobileBodies.register(device, token, metadata, startPaused = true)
+            Operation.REGISTER -> MobileBodies.register(device, token, metadata, startLinkIntent = true)
             Operation.TOKEN -> MobileBodies.token(device, token, version, metadata)
             Operation.STATE -> MobileBodies.state(device, key)
             Operation.LINK_INTENT -> MobileBodies.linkIntent(device, version)
@@ -126,7 +125,7 @@ internal class MobileApiClientTest {
         val session = """"deviceId":"$device","expectedLinkVersion":4294967297"""
         val golden = mapOf(
             Operation.REGISTER to ("POST /devices" to
-                """{"deviceId":"$device","token":"$token","platform":"android","metadata":{"os":"Android"},"startPaused":true}"""),
+                """{"deviceId":"$device","token":"$token","platform":"android","metadata":{"os":"Android"},"startLinkIntent":true}"""),
             Operation.TOKEN to ("PUT /devices/token" to
                 """{"deviceId":"$device","token":"$token","metadata":{"os":"Android"},"expectedTokenVersion":4294967297}"""),
             Operation.STATE to ("POST /devices/state" to """{"deviceId":"$device","requestId":"$key"}"""),
@@ -185,17 +184,17 @@ internal class MobileApiClientTest {
     }
 
     @Test
-    fun `optional fields are omitted and saved request bytes replay verbatim`() = runBlocking {
+    fun `optional fields are omitted and key and body survive connection recovery`() = runBlocking {
         assertEquals("""{"deviceId":"$device","token":"$token","platform":"android"}""", MobileBodies.register(device, token))
         assertEquals("""{"deviceId":"$device"}""", MobileBodies.state(device))
         assertEquals("""{"profileId":"P","topicId":"$topic"}""", MobileBodies.profileRead("P", topic))
-        val frozen = """{ "expectedTokenVersion":1, "token":"$token", "deviceId":"$device" }"""
-        val replay = MobileRequest(environment, Operation.TOKEN, credential, frozen, idempotencyKey = key)
+        val update = request(Operation.TOKEN)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"code":"stale_token"}"""))
+        assertEquals("stale_token", api.send(update).code)
         repeat(2) {
-            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"code":"operation_paused"}"""))
-            assertEquals("operation_paused", api.send(replay).code)
             val wire = take()
-            assertEquals(frozen, wire.body.readUtf8())
+            assertEquals(update.body, wire.body.readUtf8())
             assertEquals(key, wire.getHeader("Idempotency-Key"))
         }
     }
@@ -214,7 +213,7 @@ internal class MobileApiClientTest {
         assertThrows(IllegalArgumentException::class.java) { MobileBodies.guestRead(device, -1, topic) }
         for (invalid in listOf(
             MobileRequest(environment, Operation.PROFILE_UPDATE, body = "$exact "),
-            MobileRequest(environment, Operation.PROFILE_READ, body = """{"profileId":"P","topicId":"$topic","extra":1}"""),
+            MobileRequest(environment, Operation.PROFILE_READ, body = MobileBodies.state(device)),
             MobileRequest(environment, Operation.PROFILE_READ, body = MobileBodies.profileRead("P", topic), jwt = "bad"),
             MobileRequest(environment, Operation.STATE, credential, MobileBodies.state(topic)),
             MobileRequest(environment, Operation.STATE, credential, "not-json"),
@@ -231,20 +230,20 @@ internal class MobileApiClientTest {
     }
 
     @ParameterizedTest
-    @EnumSource(Operation::class, names = ["TOKEN", "UNLINK", "WIPE"])
-    fun `503 with immediate retry never sends twice`(operation: Operation) = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After: 0").setBody("""{"code":"operation_paused"}"""))
+    @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
+    fun `503 with immediate retry never resends a consent write`(operation: Operation) = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After: 0").setBody("""{"code":"policy_unavailable"}"""))
         server.enqueue(MockResponse().setResponseCode(409))
         val result = api.send(request(operation))
         assertEquals(503, result.status)
         assertEquals(0L, result.retryAfterSeconds)
-        assertEquals("operation_paused", result.code)
+        assertEquals("policy_unavailable", result.code)
         assertEquals(1, server.requestCount)
     }
 
     @Test
     fun `HTTP-date retry after uses the injected wall clock`() = runBlocking {
-        val timed = MobileApiClient(client, clock = { Stamp(58_500L, 0L, null) })
+        val timed = MobileApiClient(client, clock = { 58_500L })
         for (status in listOf(429, 503)) {
             server.enqueue(MockResponse().setResponseCode(status).addHeader("Retry-After: Thu, 01 Jan 1970 00:01:00 GMT"))
             assertEquals(2L, timed.send(request(Operation.WIPE)).retryAfterSeconds)
@@ -275,24 +274,24 @@ internal class MobileApiClientTest {
     }
 
     @ParameterizedTest
-    @EnumSource(Operation::class, names = ["TOKEN", "WIPE"])
-    fun `timeouts and redirects never cause a second exchange`(operation: Operation) = runBlocking {
-        for (status in listOf(408, 307, 308, 421)) {
+    @EnumSource(Operation::class, names = ["LINK", "WIPE", "PROFILE_UPDATE"])
+    fun `redirects are never followed`(operation: Operation) = runBlocking {
+        for (status in listOf(301, 302, 307, 308)) {
             server.enqueue(MockResponse().setResponseCode(status).addHeader("Location: /target"))
         }
         server.enqueue(MockResponse().setResponseCode(401))
-        for (status in listOf(408, 307, 308, 421)) {
+        for (status in listOf(301, 302, 307, 308)) {
             val response = api.send(request(operation))
             assertEquals(status, response.status)
-            if (status != 421) assertTrue(response.ambiguous)
+            assertTrue(response.ambiguous)
             assertFalse(take().path!!.contains("target"))
         }
         assertEquals(4, server.requestCount)
     }
 
     @ParameterizedTest
-    @EnumSource(Operation::class, names = ["TOKEN", "WIPE"])
-    fun `connection dropped after request is ambiguous with no automatic replay`(operation: Operation) = runBlocking {
+    @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
+    fun `connection dropped after consent write is ambiguous with no automatic replay`(operation: Operation) = runBlocking {
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         server.enqueue(MockResponse().setResponseCode(409))
         val result = api.send(request(operation))
