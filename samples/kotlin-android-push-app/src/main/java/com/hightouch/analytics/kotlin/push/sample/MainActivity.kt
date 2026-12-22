@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -18,7 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
-import com.hightouch.analytics.kotlin.push.HightouchPush
+import com.hightouch.analytics.kotlin.push.sample.ui.ConsentScreen
 import com.hightouch.analytics.kotlin.push.sample.ui.HomeScreen
 import com.hightouch.analytics.kotlin.push.sample.ui.LoginScreen
 import com.hightouch.analytics.kotlin.push.sample.ui.SettingsScreen
@@ -38,23 +39,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { Settings, Login, Home, SilentPushLog }
+private enum class Screen { Settings, Login, Home, Consent, SilentPushLog }
 
 @androidx.compose.runtime.Composable
 private fun AppRoot() {
     val context = LocalContext.current
     val app = context.applicationContext as MainApplication
 
-    // Pick the initial screen based on configuration + identification state.
+    // Guests need Home too: logout, token actions and consent are available before login.
     var screen by remember {
-        mutableStateOf(
-            when {
-                !app.sdkConfigured -> Screen.Settings
-                HightouchPush.userId != null -> Screen.Home
-                else -> Screen.Login
-            },
-        )
+        mutableStateOf(if (app.sdkConfigured) Screen.Home else Screen.Settings)
     }
+    var lastResult by remember { mutableStateOf("—") }
+    val home = { screen = Screen.Home }
+    BackHandler(enabled = app.sdkConfigured && screen != Screen.Home, onBack = home)
 
     // Android 13+ notification permission prompt. Fire-and-forget — the SDK is happy either way.
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -76,28 +74,33 @@ private fun AppRoot() {
             canClose = app.sdkConfigured,
             onSaved = {
                 if (app.reinitialize()) {
-                    screen = if (HightouchPush.userId != null) Screen.Home else Screen.Login
+                    lastResult = "Settings applied"
+                    home()
                 }
             },
-            onClose = { screen = Screen.Login },
+            onClose = home,
         )
         Screen.Login -> LoginScreen(
-            onLogin = { userId ->
-                HightouchPush.identify(userId)
-                screen = Screen.Home
+            mobile = app.prefs.mobileConfigured,
+            onResult = {
+                lastResult = it
+                home()
             },
-            onOpenSettings = { screen = Screen.Settings },
+            onBack = home,
         )
         Screen.Home -> HomeScreen(
-            onLogout = {
-                HightouchPush.logout()
-                screen = Screen.Login
-            },
-            onDataWiped = { screen = Screen.Login },
+            mobile = app.prefs.mobileConfigured,
+            lastResult = lastResult,
+            onResult = { lastResult = it },
+            onLogin = { screen = Screen.Login },
+            onOpenSettings = { screen = Screen.Settings },
+            onOpenConsent = { screen = Screen.Consent },
             onOpenSilentPushLog = { screen = Screen.SilentPushLog },
         )
-        Screen.SilentPushLog -> SilentPushLogScreen(
-            onBack = { screen = Screen.Home },
+        Screen.Consent -> ConsentScreen(
+            onResult = { lastResult = it },
+            onBack = home,
         )
+        Screen.SilentPushLog -> SilentPushLogScreen(onBack = home)
     }
 }

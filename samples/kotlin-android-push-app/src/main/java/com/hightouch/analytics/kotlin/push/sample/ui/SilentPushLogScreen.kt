@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.Button
 import androidx.compose.material.ButtonDefaults
 import androidx.compose.material.Card
@@ -24,6 +24,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.hightouch.analytics.kotlin.push.sample.SilentPushStore
 import java.text.DateFormat
@@ -50,9 +51,9 @@ fun SilentPushLogScreen(onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Silent push log") },
+                title = { Text("Silent push log", Modifier.testTag("silent.title")) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("silent.back")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -71,16 +72,18 @@ fun SilentPushLogScreen(onBack: () -> Unit) {
                     "No silent pushes received yet. Send one with isSilent=true and some " +
                         "customData — it arrives with no notification and shows up here, " +
                         "even if the app was in the background.",
+                    modifier = Modifier.testTag("silent.empty"),
                     style = MaterialTheme.typography.body2,
                 )
             } else {
                 LazyColumn(
                     modifier = Modifier
+                        .testTag("silent.entries")
                         .fillMaxWidth()
                         .weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(entries) { entry -> EntryCard(entry) }
+                    itemsIndexed(entries) { index, entry -> EntryCard(index, entry) }
                 }
             }
 
@@ -88,26 +91,27 @@ fun SilentPushLogScreen(onBack: () -> Unit) {
                 onClick = { SilentPushStore.clear(context) },
                 enabled = entries.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFD32F2F)),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag("silent.clear"),
             ) { Text("Clear log", color = Color.White) }
         }
     }
 }
 
 @Composable
-private fun EntryCard(entry: SilentPushStore.Entry) {
+private fun EntryCard(index: Int, entry: SilentPushStore.Entry) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
                 text = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
                     .format(Date(entry.receivedAtMillis)),
+                modifier = Modifier.testTag("silent.$index.time"),
                 style = MaterialTheme.typography.caption,
             )
-            for ((key, value) in entry.customData) {
+            entry.customData.entries.forEachIndexed { field, (key, value) ->
                 Text(
                     text = "$key = $value",
                     style = MaterialTheme.typography.body2,
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier.padding(top = 4.dp).testTag("silent.$index.field.$field"),
                 )
             }
         }

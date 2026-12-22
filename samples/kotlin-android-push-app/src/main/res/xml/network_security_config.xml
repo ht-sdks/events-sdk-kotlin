@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Permits cleartext (plain HTTP) traffic ONLY to the local development collector.
+  Permits cleartext (plain HTTP) traffic ONLY to the local collector and test JWT server.
   Android blocks cleartext by default from API 28+, but the SDK talks to a local
   Hightouch event collector over http:// (it treats loopback/10.x hosts as cleartext).
     - 10.0.2.2  : the Android emulator's alias for the host machine's loopback.
@@ -9,8 +9,15 @@
   weaken transport security for real backends.
 -->
 <network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">10.0.2.2</domain>
         <domain includeSubdomains="false">localhost</domain>
     </domain-config>
+    <!-- Android ignores this section unless the app is debuggable. Mobile always uses HTTPS. -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
 </network-security-config>

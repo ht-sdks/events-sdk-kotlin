@@ -13,9 +13,7 @@ def localPropsFile = rootProject.file('local.properties')
 if (localPropsFile.exists()) {
     localPropsFile.withInputStream { localProps.load(it) }
 }
-def localWriteKey = localProps.getProperty('hightouch.writeKey', '')
-def localAppId = localProps.getProperty('hightouch.appId', '')
-def localApiHost = localProps.getProperty('hightouch.apiHost', '')
+def localDefault = { name -> groovy.json.JsonOutput.toJson(localProps.getProperty("hightouch.${name}", "")) }
 
 android {
     namespace 'com.hightouch.analytics.kotlin.push.sample'
@@ -28,9 +26,13 @@ android {
         versionCode 1
         versionName "0.1.0"
 
-        buildConfigField("String", "HIGHTOUCH_WRITE_KEY", "\"${localWriteKey}\"")
-        buildConfigField("String", "HIGHTOUCH_APP_ID", "\"${localAppId}\"")
-        buildConfigField("String", "HIGHTOUCH_API_HOST", "\"${localApiHost}\"")
+        buildConfigField("String", "HIGHTOUCH_WRITE_KEY", localDefault("writeKey"))
+        buildConfigField("String", "HIGHTOUCH_APP_ID", localDefault("appId"))
+        buildConfigField("String", "HIGHTOUCH_API_HOST", localDefault("apiHost"))
+        buildConfigField("String", "HIGHTOUCH_MOBILE_REGION", localDefault("mobileRegion"))
+        buildConfigField("String", "HIGHTOUCH_MOBILE_BASE_URL", localDefault("mobileBaseUrl"))
+        buildConfigField("String", "HIGHTOUCH_MESSAGES_HOST", localDefault("messagesHost"))
+        buildConfigField("String", "HIGHTOUCH_JWT_URL", localDefault("jwtUrl"))
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
