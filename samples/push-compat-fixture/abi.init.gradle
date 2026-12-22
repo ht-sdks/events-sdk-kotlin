@@ -1,0 +1,12 @@
+// Opt in only during the API comparison, including in the pristine pre-Mobile checkout.
+// Kotlin 2.4 includes JetBrains' BCV-compatible JVM dumper; no extra build plugin needed.
+gradle.beforeProject { project ->
+    if (project.path == ':android-push') {
+        project.pluginManager.withPlugin('kotlin-android') {
+            def abi = project.extensions.getByName('kotlin').abiValidation
+            abi.enabled.set(true)
+            abi.referenceDumpDir.set(project.layout.buildDirectory.dir('compat-api'))
+            abi.filters.exclude.annotatedWith.add('com.hightouch.analytics.kotlin.core.InternalHightouchApi')
+        }
+    }
+}

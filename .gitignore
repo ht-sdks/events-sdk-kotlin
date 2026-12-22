@@ -17,4 +17,6 @@ local.properties
 .idea
 /core/bin
 e2e-cli/build/
+samples/push-e2e-host/build/
+samples/push-minified-fixture/build/
 claude/

@@ -1,0 +1,63 @@
+plugins {
+    id 'com.android.library'
+    id 'kotlin-android'
+}
+
+// The same client sources are compiled exactly once per build. In binary mode the current
+// push project is a test dependency only: it cannot satisfy a missing 0.2.0 client symbol.
+def binary = providers.gradleProperty('pushCompatBinary').isPresent()
+def ambiguous = providers.gradleProperty('pushCompatAmbiguous').isPresent()
+if (binary || ambiguous) {
+    // Never reuse incremental compilation outputs from the current-SDK source check.
+    layout.buildDirectory.set(file(binary ? 'build/binary' : 'build/ambiguous'))
+}
+
+android {
+    namespace 'com.hightouch.compat'
+    compileSdk 34
+    defaultConfig {
+        minSdk 21
+        targetSdk 33
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    sourceSets {
+        main.java.srcDirs = binary ? ['src/legacy/java'] : ['src/legacy/java', 'src/current/java']
+        if (ambiguous) {
+            main.java.srcDir 'src/ambiguous/java'
+        }
+        if (binary) {
+            test.java.srcDir 'src/binaryTest/java'
+        }
+    }
+    testOptions.unitTests.includeAndroidResources = true
+}
+
+if (binary) {
+    // Android compileOnly takes a JAR, not an AAR. Keep the old SDK and its dependency
+    // graph off the runtime classpath and out of normal builds (including IDE sync).
+    def baseline = configurations.create('baselinePushAar')
+    dependencies.add(baseline.name, 'com.hightouch.analytics.kotlin:android-push:0.2.0@aar')
+    def extract = tasks.register('extractBaselinePush', Sync) {
+        from({ zipTree(baseline.singleFile) }) {
+            include 'classes.jar'
+        }
+        into layout.buildDirectory.dir('baseline-push')
+    }
+    dependencies {
+        compileOnly files(layout.buildDirectory.file('baseline-push/classes.jar')).builtBy(extract)
+        compileOnly project(':android')
+        compileOnly 'com.google.firebase:firebase-messaging:23.4.1'
+
+        testImplementation project(':android-push')
+        testImplementation 'junit:junit:4.13.2'
+        testImplementation 'org.robolectric:robolectric:4.14.1'
+        testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.1'
+    }
+} else {
+    dependencies {
+        implementation project(':android-push')
+    }
+}

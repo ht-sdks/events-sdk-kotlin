@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- The fixture must remain offline even if a dependency requests network access. -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <application android:icon="@android:drawable/ic_dialog_info" android:process=":custom" />
+</manifest>
