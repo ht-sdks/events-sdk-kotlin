@@ -50,11 +50,14 @@ put credentials, raw logs or generated evidence in this checkout.
 | `KEY_A`, `KEY_B`, `KEY_ROGUE` | Paths to disposable RSA private PEMs. Only A's public key in slot 1 initially. B is for rotation; rogue is never registered |
 | `TOPIC_IN`, `TOPIC_OUT`, `TOPIC_DOI`, `TOPIC_UNGRANTED` | Granted opt-in, opt-out and double-opt-in push topic UUIDs and an ungranted topic |
 | `IOS_APP_ID`, `TOPIC_IOS_ONLY` | Raw iOS peer sharing the same model, A and `TOPIC_IN`; topic granted only to the peer |
+| `OTHER_MODEL_APP_ID` | D9 `mobile_api` peer in the same workspace with key A and `TOPIC_IN` but a different parent model |
 | `NO_GUEST_APP_ID`, `NO_GUEST_TOPIC` | D3 Android fixture in a separate workspace without a guest model, with a granted topic |
 | `FRESH_APP_ID`, `DISABLED_APP_ID`, `OTHER_REGION_APP_ID`, `LEGACY_APP_ID` | F1 disposable revision-zero Android app, F6 disabled, mismatched-region and legacy fixtures |
 | `COMPOSE_FILE`, `COMPOSE_PROJECT`, `CONTAINER_PORT`, `ISOLATED_PORT` | Local Compose entry file and project with `cep-inapp-gateway`, service HTTP port and unused loopback host port for a second instance |
 | `LIMIT_REDIS_URL`, `GATEWAY_RESOURCE` | Empty **dedicated local** Redis database reachable from Compose for G4; Tilt gateway log resource for G8 |
-| `IMPORT_URL`, `SERVICE_KEY`, `ENGAGEMENT_CONTEXT` | H4 local HTTPS Consent Center push import `/batch` URL, local key with `can_ingest_cep_push_tokens`, JSON message context from an actual test execution. Set `NODE_EXTRA_CA_CERTS` for local TLS |
+| `IMPORT_URL`, `SERVICE_KEY` | `https://cep-consent-center.local.hightouch.dev/api/v1/push-tokens/batch` and local key authorized for imports and subscription batch-get. Set `NODE_EXTRA_CA_CERTS` for local TLS |
+| `BATCH_GET_BODY` | D8 one-item JSON template for `/api/v1/subscriptions/batch-get` with literal `"$appId"`, `"$profileId"`, `"$topicId"` placeholders and `includeConsentVersion: true` |
+| `IMPORT_BODY`, `ENGAGEMENT_CONTEXT` | H4 one-item JSON import template with `"$appId"`, `"$token"` and optional `"$deviceId"` placeholders; JSON message context from an actual local test execution |
 
 ## Commands and interpretation
 
@@ -63,7 +66,7 @@ node "$HT_E2E_HARNESS_DIR/control.mjs" --list  # offline; no fixture access
 node "$HT_E2E_HARNESS_DIR/control.mjs" catalog # or one ID, e.g. G4
 ```
 
-The controller emits redacted JSONL per case and exits nonzero on failure or a blocked
+The Tier 2 catalog has 51 cases (G5 retired). The controller emits redacted JSONL per case and exits nonzero on failure or a blocked
 step. F1 and H4 require dashboard/warehouse confirmation in a terminal. Missing fixtures
 or confirmation are not passes. H1–H3 retain a dispatcher selection in memory and call
 the real backend eligibility function after the SDK mutation; they do not run a campaign
