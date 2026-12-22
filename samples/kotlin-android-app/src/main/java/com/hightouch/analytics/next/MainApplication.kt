@@ -2,7 +2,7 @@ package com.hightouch.analytics.next
 
 import android.app.Application
 import android.util.Log
-import com.google.android.gms.tasks.OnCompleteListener
+import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.hightouch.analytics.kotlin.android.Analytics
 import com.hightouch.analytics.kotlin.core.*
@@ -10,7 +10,6 @@ import com.hightouch.analytics.next.plugins.AndroidRecordScreenPlugin
 import com.hightouch.analytics.next.plugins.PushNotificationTracking
 import com.hightouch.analytics.kotlin.core.platform.Plugin
 import com.hightouch.analytics.kotlin.core.platform.policies.CountBasedFlushPolicy
-import com.hightouch.analytics.kotlin.core.platform.policies.FrequencyFlushPolicy
 import com.hightouch.analytics.kotlin.core.utilities.*
 import java.net.HttpURLConnection
 
@@ -25,7 +24,7 @@ class MainApplication : Application() {
         // Replace it with your key to the encrypted storage
         val secretKey = ByteArray(32) { 1 }
 
-        analytics = Analytics("tteOFND0bb5ugJfALOJWpF0wu1tcxYgr", applicationContext) {
+        analytics = Analytics(BuildConfig.SEGMENT_WRITE_KEY, applicationContext) {
             this.collectDeviceId = true
             this.trackApplicationLifecycleEvents = true
             this.trackDeepLinks = true
@@ -62,17 +61,10 @@ class MainApplication : Application() {
         })
         analytics.add(PushNotificationTracking)
 
-        FirebaseMessaging.getInstance().token.addOnCompleteListener(OnCompleteListener { task ->
-            if (!task.isSuccessful) {
-                Log.w("SegmentSample", "Fetching FCM registration token failed", task.exception)
-                return@OnCompleteListener
+        if (FirebaseApp.getApps(this).isNotEmpty()) {
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                if (!task.isSuccessful) Log.w("SegmentSample", "Fetching FCM registration token failed")
             }
-
-            // Get new FCM registration token
-            val token = task.result ?: ""
-
-            // Log and toast
-            Log.d("SegmentSample", token)
-        })
+        }
     }
 }

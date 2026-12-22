@@ -9,6 +9,7 @@ android {
     defaultConfig {
         applicationId "com.hightouch.analytics.javaandroidapp"
         minSdkVersion 16
+        multiDexEnabled true
         targetSdkVersion 33
         versionCode 1
         versionName "1.0"
@@ -35,6 +36,7 @@ android {
 
 dependencies {
     implementation project(':android')
+    implementation 'androidx.multidex:multidex:2.0.1'
 
     implementation 'androidx.appcompat:appcompat:1.4.0'
     implementation 'com.google.android.material:material:1.4.0'

@@ -21,18 +21,10 @@ object PushNotificationTracking : Plugin, AndroidLifecycle {
     override lateinit var analytics: Analytics
 
     override fun onActivityCreated(activity: Activity?, savedInstanceState: Bundle?) {
-        val bundle = if (savedInstanceState == null) {
-            activity?.intent?.extras
-        } else {
-            Bundle().apply {
-                if (savedInstanceState != null) {
-                    putAll(savedInstanceState)
-                }
-                if (activity?.intent?.extras != null) {
-                    putAll(activity?.intent?.extras)
-                }
-            }
-        }
+        val extras = activity?.intent?.extras
+        val bundle = savedInstanceState?.let { saved ->
+            Bundle(saved).apply { extras?.let(::putAll) }
+        } ?: extras
         checkPushNotification(bundle)
     }
 
