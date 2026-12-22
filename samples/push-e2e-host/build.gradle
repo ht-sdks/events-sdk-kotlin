@@ -1,0 +1,34 @@
+plugins {
+    id 'com.android.application'
+    id 'kotlin-android'
+}
+
+// Deliberately no Google Services plugin or Firebase configuration. Only register(token)
+// supplies tokens, including the mock provider's deterministic rejection fixtures.
+android {
+    namespace 'com.hightouch.analytics.kotlin.push.e2e'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.hightouch.analytics.kotlin.push.e2e'
+        minSdk 23
+        targetSdk 34
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+androidComponents {
+    beforeVariants(selector().withBuildType('release')) { it.enable = false }
+}
+
+dependencies {
+    implementation project(':android-push')
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+    androidTestImplementation 'androidx.test:runner:1.5.2'
+    androidTestImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.1'
+}
