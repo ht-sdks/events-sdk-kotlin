@@ -58,9 +58,20 @@ open class Analytics protected constructor(
     private val dataCollectionPersistMutex = Mutex()
 
     @Volatile
+    private var pushResumeListener: (() -> Unit)? = null
+
+    @InternalHightouchApi
+    @JvmSynthetic
+    fun setPushResumeListener(listener: (() -> Unit)?) {
+        pushResumeListener = listener
+    }
+
+    @Volatile
     var enabled = true
         set(value) {
+            val resuming = value && !field
             field = value
+            if (resuming) pushResumeListener?.invoke()
             analyticsScope.launch(analyticsDispatcher) {
                 store.dispatch(System.ToggleEnabledAction(value), System::class)
             }
