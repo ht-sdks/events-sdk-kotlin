@@ -44,6 +44,8 @@ internal class MobileSyncEngine(
     private val slot = Mutex()
     private val ready = CompletableDeferred<Unit>()
     private val jwts = JwtCache(this, clock, scope, host.post, { host.auth }, host.report)
+    // Session-local only. In Off mode the server may accept every JWT without verifying it.
+    private val triedLinkJwtHashes = mutableSetOf<String>()
     private val subscriptions = ConsentCoordinator(this, scope, jwts)
     private val waiters = mutableListOf<CompletableDeferred<Identify>>()
     private val failures = mutableMapOf<Pool, Int>()
@@ -128,6 +130,7 @@ internal class MobileSyncEngine(
     @Synchronized
     fun foreground() {
         if (!enabled) return wake()
+        rejected = 0
         if (pending) scope.launch { host.enqueue(false) }
         // A late hold can arrive even after a version-preserving guest logout. Foregrounds
         // periodically compare with the server, rather than retaining a set of old intent IDs.
@@ -151,8 +154,10 @@ internal class MobileSyncEngine(
         if (!scope.isActive || state.wipe || !MobileValidation.token(value)) return
         if (explicit || value != token) rejected = 0
         fetchTag = Any()
+        val previousFence = inboxFence
         token = value
         host.saveToken(value)
+        if (previousFence == null && inboxFence != null) host.fenceChanged()
         wake()
     }
 
@@ -160,7 +165,7 @@ internal class MobileSyncEngine(
     private fun identity(id: String?, wipe: Boolean = false, disableCollection: Boolean = false) {
         if (state.user == id && !wipe) return
         ordinary?.cancel()
-        jwts.clear()
+        clearAuth()
         settle(Identify.Superseded)
         rejected = 0
         if (wipe) {
@@ -185,18 +190,31 @@ internal class MobileSyncEngine(
     fun identify(userId: String, jwt: String?): Deferred<Identify> {
         if (state.wipe) return CompletableDeferred(Identify.Deferred("wipe_pending"))
         identity(userId)
-        if (jwt != null) jwts.setJwt(userId, jwt)
+        resumeLink(jwt?.takeIf { jwts.setJwt(userId, it) })
         if (state.linked) return CompletableDeferred(Identify.ReusedLink)
-        update { it.copy(authBlock = null) }
         return CompletableDeferred<Identify>().also { waiters.add(it); wake() }
     }
 
     @Synchronized
     fun setJwt(userId: String, jwt: String) {
         if (jwts.setJwt(userId, jwt)) {
-            update { it.copy(authBlock = null) }
+            resumeLink(jwt)
             wake()
         }
+    }
+
+    private fun resumeLink(jwt: String?) {
+        rejected = 0
+        update {
+            val upgrade = it.linked && it.server?.linkVerified == false &&
+                jwt != null && MobileHash.sha256(jwt) !in triedLinkJwtHashes
+            it.copy(mine = if (upgrade) null else it.mine, authBlock = null)
+        }
+    }
+
+    private fun clearAuth() {
+        jwts.clear()
+        triedLinkJwtHashes.clear()
     }
 
     @Synchronized
@@ -219,7 +237,7 @@ internal class MobileSyncEngine(
     fun close() {
         scope.cancel()
         ready.complete(Unit)
-        jwts.clear()
+        clearAuth()
         settle(Identify.Superseded)
     }
 
@@ -253,7 +271,7 @@ internal class MobileSyncEngine(
             if (!scope.isActive) return false
             token = null
             fetchTag = Any()
-            jwts.clear()
+            clearAuth()
             credential = null
             resolved = false
             if (!update { State(it.env, userSeq = it.userSeq + 1, collectionOff = it.collectionOff,
@@ -266,14 +284,25 @@ internal class MobileSyncEngine(
 
     private suspend fun reconcile() {
         timer?.cancel()
-        if (!update { it } || !resolve()) return
+        // Retry-After is capped at a day. A later deadline means the wall clock moved back.
+        val latest = clock() + DAY
+        val retryAuth = !ready.isCompleted && host.auth != null
+        val prepared = update {
+            it.copy(
+                retryAt = it.retryAt.filterValues { deadline -> deadline <= latest },
+                authBlock = if (retryAuth) null else it.authBlock,
+            )
+        }
+        if (!prepared || !resolve()) return
         ready.complete(Unit)
-        val metadata = host.metadata()
+        val currentMetadata = host.metadata()
+        val metadataHash = MobileHash.sha256(currentMetadata.toString())
         while (enabled && durable) {
             val s = state
             val value = token
             val now = clock()
             if (s.wipe && s.deviceId == null) { retire("confirmed"); return }
+            val metadata = currentMetadata.takeUnless { metadataHash == s.rejectedMetadata }
             val address = value?.let { Address(it, metadata) }
             val op = s.next(address, now, host.heartbeatMillis, host.collection())
             if (op == null || !pending && rejected >= 8 && op != STATE) {
@@ -291,7 +320,7 @@ internal class MobileSyncEngine(
         }
     }
 
-    private suspend fun send(s: State, op: Operation, value: String?, metadata: JsonObject,
+    private suspend fun send(s: State, op: Operation, value: String?, metadata: JsonObject?,
                              replay: InFlight? = null): Boolean {
         val secret = credential ?: return false
         val id = secret.deviceId
@@ -319,6 +348,7 @@ internal class MobileSyncEngine(
             val response = exchange(request, s) ?: return false
             if (response.success) {
                 failures.remove(op.pool)
+                if (op == LINK) failures.remove(Pool.VERIFICATION)
                 if (op != STATE) rejected = 0
                 lastProbe = clock()
                 if (op == WIPE) return retire("confirmed")
@@ -337,6 +367,11 @@ internal class MobileSyncEngine(
                     return resolveRegistration(s, value, metadata, response)
                 // Refusal of a replay is not proof that the original POST never landed.
                 if (replay != null && response.status != 409) return defer(Pool.STANDARD, response)
+                // The gateway's timezone database can differ from Android's. A new body
+                // needs a fresh key, and the rejected metadata must not trigger a heartbeat.
+                if (address != null && metadata != null && response.code == "invalid_request") {
+                    return update { it.copy(inFlight = null, rejectedMetadata = address.metadata) }
+                }
                 return failure(op, response)
             }
             if (!update { if (it.userSeq == s.userSeq) it.copy(inFlight = null, authBlock = error) else it }) return false
@@ -353,7 +388,7 @@ internal class MobileSyncEngine(
 
     /** A state read can beat the first POST. Replay the original sign-in flag and key even
      * after logout. Without the original inputs (or on a wipe), allow late commits to drain. */
-    private suspend fun resolveRegistration(s: State, value: String?, metadata: JsonObject, response: MobileResponse): Boolean {
+    private suspend fun resolveRegistration(s: State, value: String?, metadata: JsonObject?, response: MobileResponse): Boolean {
         val write = requireNotNull(s.inFlight)
         val age = clock() - write.at
         if (!s.wipe && collect && value != null && write.address == Address(value, metadata) &&
@@ -370,6 +405,7 @@ internal class MobileSyncEngine(
         val job = synchronized(this) {
             if (!enabled || !safety && !collect || state.userSeq != before.userSeq || state.wipe != before.wipe ||
                 state.inFlight?.key != (request.idempotencyKey ?: before.inFlight?.key)) return null
+            if (op == LINK && request.jwt != null) triedLinkJwtHashes.add(MobileHash.sha256(request.jwt))
             scope.async(start = CoroutineStart.LAZY) { transmit(request) }.also { if (!safety) ordinary = it }
         }
         return try {
@@ -390,12 +426,13 @@ internal class MobileSyncEngine(
     }
 
     private fun failure(op: Operation, response: MobileResponse): Boolean {
-        rejected++
+        // Only definitive refusals consume the budget. Outages and throttling back off per pool.
+        if (!response.ambiguous && response.status != 429 && response.status != 503) rejected++
         if (response.code == "installation_invalid") {
             return if (state.wipe) retire("no_server_record") else retire("invalid", Reset.INVALID_CREDENTIAL)
         }
         if (response.status == 409 && op != STATE) {
-            if (!update { it.copy(inFlight = null, probe = true) }) return false
+            if (!update { it.copy(inFlight = null, conflict = true) }) return false
             return rejected == 1 || defer(op.pool, response)
         }
         // Keep the minted ID on a refused POST. A restart must retry registration, not

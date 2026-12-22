@@ -49,6 +49,55 @@ class MobileAcceptanceTest {
         assertEquals("A", device.user)
     }
 
+    @Test fun `invalid registration metadata is omitted once without losing the sign-in intent`() = handset {
+        timezone = "Mars/Olympus"
+        server.reject(REGISTER, 400, "invalid_request")
+        providerToken = null
+        start()
+        turn { identify("A") }
+        turn { rotate(ORIGINAL) }
+        assertEquals(listOf(REGISTER, REGISTER, LINK), calls.map { it.op })
+        val (first, retry, link) = calls
+        assertTrue("metadata" in first.fields)
+        assertFalse("metadata" in retry.fields)
+        assertNotEquals(first.key, retry.key)
+        assertEquals(first.deviceId, retry.deviceId)
+        assertEquals(true, retry.fields.flag("startLinkIntent"))
+        assertEquals(retry.key, link.fields.text("intentRequestId"))
+        assertEquals(Link.Linked("A", true), state.linkState)
+        start()
+        assertTrue(server.calls(TOKEN).isEmpty())
+    }
+
+    @Test fun `token fallback uses a fresh key and retries metadata only after it changes`() = handset {
+        start()
+        timezone = "Mars/Olympus"
+        server.reject(TOKEN, 400, "invalid_request")
+        turn { rotate() }
+        val updates = server.calls(TOKEN)
+        assertEquals(2, updates.size)
+        assertNotEquals(updates[0].key, updates[1].key)
+        assertTrue("metadata" in updates.first().fields)
+        assertFalse("metadata" in updates.last().fields)
+        assertEquals(ROTATED, device.token)
+        turn { engine.wake() }
+        assertEquals(2, server.calls(TOKEN).size)
+        timezone = "Asia/Kolkata"
+        turn { engine.wake() }
+        assertEquals(3, server.calls(TOKEN).size)
+        assertTrue("metadata" in calls.last().fields)
+    }
+
+    @Test fun `invalid request even without metadata backs off instead of looping`() = handset {
+        server.reject(REGISTER, 400, "invalid_request", count = 2)
+        start()
+        assertEquals(2, calls.size)
+        assertNull(state.server)
+        assertTrue(state.wait(Pool.REGISTRATION, time) > 0)
+        advance(10_000)
+        assertEquals(Link.Guest, state.linkState)
+    }
+
     private fun MobileAcceptanceHarness.assertRegistrationCancelled() {
         val registration = calls.first()
         val cancel = server.calls(UNLINK).single()
@@ -231,11 +280,78 @@ class MobileAcceptanceTest {
         assertEquals(Identify.Linked(true), result(identify("A")))
         val requestId = device.link
         assertEquals(Identify.ReusedLink, result(identify("A", jwt("wrong-subject"))))
+        turn { engine.setJwt("A", jwt("replacement")) }
         assertEquals(Link.Linked("A", true), state.linkState)
         assertEquals(1, server.calls(LINK).size)
         turn { logout() }
         assertEquals(Identify.Linked(true), result(identify("A")))
         assertNotEquals(requestId, device.link)
+    }
+
+    @Test fun `a fresh JWT upgrades an unverified link through identify or setJwt`() {
+        for (setter in listOf(false, true)) handset {
+            server.policy = FakeMobileServer.Policy.WARN
+            answer = { null }
+            start()
+            assertEquals(Identify.Linked(false, JwtError.MISSING), result(identify("A", null)))
+            server.policy = FakeMobileServer.Policy.ENFORCE
+            val before = calls.size
+            assertEquals(Identify.ReusedLink, result(identify("A", null)))
+            turn { engine.setJwt("B", jwt("B")) }
+            assertEquals(before, calls.size)
+            if (setter) turn { engine.setJwt("A", jwt("A")) }
+            else assertEquals(Identify.Linked(true), result(identify("A")))
+            assertEquals(listOf(LINK_INTENT, LINK), calls.drop(before).map { it.op })
+            assertTrue(device.verified)
+            assertEquals(Link.Linked("A", true), state.linkState)
+        }
+    }
+
+    @Test fun `verification off never retries a JWT already tried in this session`() = handset {
+        server.policy = FakeMobileServer.Policy.OFF
+        start()
+        assertEquals(Identify.Linked(false), result(identify("A")))
+        assertEquals(Identify.ReusedLink, result(identify("A")))
+        turn { engine.setJwt("A", jwt("A")) }
+        assertEquals(1, server.calls(LINK).size)
+        turn { engine.setJwt("A", jwt("replacement")) }
+        assertEquals(Identify.ReusedLink, result(identify("A", jwt("replacement"))))
+        assertEquals(Identify.ReusedLink, result(identify("A")))
+        assertEquals(2, server.calls(LINK).size)
+        turn { logout() }
+        assertEquals(Identify.Linked(false), result(identify("A", null)))
+        assertEquals(Identify.Linked(false), result(identify("A", jwt("replacement"))))
+    }
+
+    @Test fun `a cold start retries a persisted rejection via the handler once per launch`() = handset {
+        start()
+        answer = { null }
+        assertEquals(Identify.AuthenticationFailed(JwtError.MISSING), result(identify("A", null)))
+        assertEquals(JwtError.MISSING, disk.authBlock)
+        start()
+        turn { engine.foreground() }
+        advance(600_000)
+        assertEquals(2, server.calls(LINK).size)
+        val requests = authRequests.size
+        answer = ::jwt
+        start()
+        assertEquals(requests + 1, authRequests.size)
+        assertEquals(Link.Linked("A", true), state.linkState)
+        assertNull(disk.authBlock)
+    }
+
+    @Test fun `cold start notifies the inbox when the acknowledged provider token arrives`() = handset {
+        start()
+        result(identify("A"))
+        providerToken = null
+        start()
+        assertNull(engine.inboxScope().fence)
+        val before = fenceChanges
+        turn { fetches.single()(ORIGINAL) }
+        assertNotNull(engine.inboxScope().fence)
+        turn { rotate(ORIGINAL) }
+        assertEquals(before + 1, fenceChanges)
+        assertTrue(server.calls(TOKEN).isEmpty())
     }
 
     @Test fun `a rejected JWT can refresh once and a missing JWT blocks only linking`() = handset {
@@ -283,6 +399,81 @@ class MobileAcceptanceTest {
         assertTrue(failures.isEmpty())
     }
 
+    @Test fun `token rotation recovers after eight throttles without another provider event`() = handset {
+        start()
+        server.reject(TOKEN, 429, "rate_limited", 1, count = 8)
+        turn { rotate() }
+        advance(600_000)
+        assertEquals(9, server.calls(TOKEN).size)
+        assertEquals(ROTATED, device.token)
+        assertNotNull(state.ack)
+    }
+
+    @Test fun `eight transient failures do not stop automatic recovery of an account switch`() {
+        for (status in listOf(0, 429, 503)) handset {
+            start()
+            result(identify("C"))
+            when (status) {
+                0 -> {
+                    server.reject(LINK_INTENT, 0, "offline")
+                    server.reject(STATE, 0, "offline", count = 7)
+                }
+                429 -> server.reject(LINK_INTENT, 429, "rate_limited", 1, count = 8)
+                503 -> server.reject(LINK, 503, "verification_unavailable", 1, count = 8)
+            }
+            assertEquals(Identify.Deferred("retry"), result(identify("A")))
+            advance(600_000)
+            assertEquals(8, calls.count { it.answer?.status == status })
+            assertEquals("A", device.user)
+            assertEquals(Link.Linked("A", true), state.linkState)
+        }
+    }
+
+    @Test fun `explicit host activity re-arms the definitive rejection budget`() {
+        for (event in listOf("foreground", "identify", "setJwt")) handset {
+            start()
+            server.reject(LINK_INTENT, 403, "mobile_not_enabled", count = 8)
+            turn { identify("A") }
+            advance(600_000)
+            assertEquals(8, server.calls(LINK_INTENT).size)
+            assertEquals("guest", device.state)
+            turn {
+                when (event) {
+                    "foreground" -> engine.foreground()
+                    "identify" -> identify("A")
+                    "setJwt" -> engine.setJwt("A", jwt("A"))
+                }
+            }
+            assertEquals(Link.Linked("A", true), state.linkState)
+        }
+    }
+
+    @Test fun `a throttled cold start probe does not delay logout or wipe`() {
+        for (erase in listOf(false, true)) handset {
+            start()
+            result(identify("A"))
+            val original = device
+            server.reject(STATE, 429, "rate_limited", 60)
+            start()
+            assertTrue(state.probe)
+            assertEquals(60_000L, state.wait(Pool.STANDARD, time))
+            val now = time
+            turn { if (erase) wipe() else logout() }
+            assertEquals(now, server.calls(if (erase) WIPE else UNLINK).single().at)
+            if (erase) assertTrue(original.revoked) else assertEquals("guest", original.state)
+        }
+    }
+
+    @Test fun `a backward clock correction drops impossible floors but preserves a one day floor`() = handset {
+        start()
+        val floors = mapOf(Pool.STANDARD to time + 30 * DAY, Pool.HOLD to time + DAY)
+        assertTrue(disk.copy(retryAt = floors).write(files))
+        start()
+        assertEquals(mapOf(Pool.HOLD to time + DAY), disk.retryAt)
+        turn { rotate() }
+        assertEquals(ROTATED, device.token)
+    }
+
     @Test fun `verification outage allows immediate rotation and profile read while link waits`() = handset {
         start()
         server.reject(LINK, 503, "verification_unavailable", 300)
@@ -296,6 +487,11 @@ class MobileAcceptanceTest {
         assertEquals(1, server.calls(LINK).size)
         advance(300_000)
         assertEquals(Link.Linked("A", true), state.linkState)
+        server.reject(LINK, 503, "verification_unavailable")
+        turn { identify("B") }
+        assertTrue(state.wait(Pool.VERIFICATION, time) in 500L..1_000L)
+        advance(1_000)
+        assertEquals(Link.Linked("B", true), state.linkState)
     }
 
     @Test fun `a throttled hold never rotates onto A and cannot delay logout or wipe`() {

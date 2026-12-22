@@ -35,7 +35,7 @@ internal data class Snapshot(
 /** Only hashes cross the persistence boundary. Never save a request, FCM token, secret or JWT. */
 @Serializable
 internal data class Address(val token: String, val metadata: String) {
-    constructor(token: String, metadata: JsonObject) : this(MobileHash.sha256(token), MobileHash.sha256(metadata.toString()))
+    constructor(token: String, metadata: JsonObject?) : this(MobileHash.sha256(token), MobileHash.sha256(metadata.toString()))
     override fun toString() = "Address"
 }
 
@@ -66,14 +66,17 @@ internal data class State(
     val ackAt: Long = 0,
     val inFlight: InFlight? = null,
     val probe: Boolean = false,
+    val conflict: Boolean = false,
+    val rejectedMetadata: String? = null,
     val authBlock: HightouchPushJwtError? = null,
     val retryAt: Map<Pool, Long> = emptyMap(),
 ) {
     val linked get() = user != null && mine != null && server?.linkState == "linked" && server.linkRequestId == mine
     val ownsIntent get() = user != null && mine != null && server?.linkState == "link_pending" && server.intentRequestId == mine
+    val unknownInstallation get() = server == null && (probe || conflict)
     val unlinking get() = user == null && deviceId != null &&
         (server != null && server.linkState != "guest" || inFlight?.op == LINK_INTENT ||
-            inFlight?.op == REGISTER && inFlight.userSeq != null || probe && server == null)
+            inFlight?.op == REGISTER && inFlight.userSeq != null || unknownInstallation)
     val linkState: Link get() = when {
         wipe -> Link.Unavailable(HightouchPushUnavailableReason.DELETION_PENDING)
         unlinking -> Link.Unlinking
@@ -122,7 +125,7 @@ internal data class State(
         }
         val proven = write?.address?.takeIf { receipt && snapshot.tokenVersion == expected }
         return copy(
-            server = snapshot, inFlight = null, probe = false,
+            server = snapshot, inFlight = null, probe = false, conflict = false,
             mine = owner?.takeIf { it == mine || it == key },
             ack = proven ?: ack?.takeIf { server?.tokenVersion == snapshot.tokenVersion },
             ackAt = if (proven != null) now else ackAt,
@@ -160,7 +163,8 @@ internal data class State(
 }
 
 internal const val DAY = 86_400_000L
-internal fun State.wait(pool: Pool, now: Long): Long = ((retryAt[pool] ?: 0) - now).coerceIn(0, DAY)
+internal fun State.wait(pool: Pool, now: Long): Long =
+    retryAt[pool]?.minus(now)?.takeIf { it in 1..DAY } ?: 0L
 
 /** One decision per pass. Safety work precedes collection gates; a disabled SDK sends nothing.
  * Never rotate onto someone else's link while a switch is waiting for its hold budget. */
@@ -169,10 +173,12 @@ internal fun State.next(address: Address?, now: Long, interval: Long, collection
     val op = when {
         wipe && deviceId == null -> null
         inFlight?.op == WIPE -> WIPE // only an exact replay can recover a revocation receipt
-        inFlight != null || probe -> STATE
+        // Resolve uncertainty or a known stale version first. A routine refresh can wait.
+        inFlight != null || conflict || unknownInstallation -> STATE
         wipe -> WIPE
+        user == null && server != null && server.linkState != "guest" -> UNLINK
+        probe -> STATE
         server == null -> if (address != null && collect) REGISTER else null
-        user == null && server.linkState != "guest" -> UNLINK
         !collect -> null
         user != null && !linked && !ownsIntent -> LINK_INTENT
         address != null && (address.token != ack?.token || server.providerStatus == "active" &&

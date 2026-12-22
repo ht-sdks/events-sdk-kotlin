@@ -63,8 +63,9 @@ The sample's Mobile URL override, diagnostics and health check are internal QA A
   `{pkid, jwt}`. Alternatively enter a test JWT or leave it blank. While configured,
   the handler may fetch a JWT even for an empty field. Repeat under each server
   verification setting. Inspect **Last result** and **Link state** separately.
-  Repeat with the same linked ID and a different JWT: `ReusedLink` doesn't verify
-  the replacement. The link state describes verification at link time.
+  Repeat with the same verified ID and a different JWT: `ReusedLink` doesn't verify
+  the replacement. For an unverified link, switch to Enforce and supply a fresh
+  valid JWT through **Switch user** (same ID) or **Set JWT**. Expect a new, verified link.
 - **Switch user** calls identify directly. Try **Set JWT**, **Log out** (also as
   a guest), and **Wipe data**. Watch link state and deletion status for completion;
   a cleared requested user doesn't mean the server has unlinked yet.

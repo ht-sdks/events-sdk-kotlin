@@ -81,7 +81,7 @@ marketing. The result describes the first outcome, not the end of every retry:
 | Result | What to do |
 | --- | --- |
 | `Linked(verified, warning)` | The link succeeded. `verified` describes the JWT that established this link. Verification off can yield `false`; a warning means the server accepted an unverified link. |
-| `ReusedLink` | This user was already linked. No new link was made and this result doesn't verify a replacement JWT. `linkState` still describes the original link. |
+| `ReusedLink` | The link was already verified, or no new JWT was supplied for an unverified link. This result doesn't verify a replacement JWT. `linkState` still describes the original link. |
 | `RegistrationRequired` | The SDK keeps the sign-in and links after registration. Don't loop on `identify`. |
 | `AuthenticationFailed(error)` | Check the exact subject and audience. Supply a fresh JWT. When verification is enforced, a rejected link stays pending. |
 | `Deferred(reason)` | Check collection, storage and pending work. This isn't a confirmed link. In particular, don't assume the sign-in survived a storage failure. |
@@ -95,8 +95,14 @@ that user. The setter accepts only the exact current user. JWTs are session-scop
 and memory-only. A switch, logout, wipe, installation change or process exit clears
 them. Don't log them or put them in analytics traits.
 
+To upgrade an unverified link after enabling verification, pass a fresh JWT to
+`identify` or `setJwt` for the linked user. The SDK requests a new link intent and
+links again without logging out. It won't repeat this for a JWT already tried in
+the current session. A verified link is reused even if the JWT changes.
+
 For recovery after a cold start, pass an application-scoped `HightouchPushAuthHandler`
-to the builder. The SDK holds it strongly and calls it on the main thread. For example,
+to the builder. A previously rejected pending link gets another attempt on startup.
+The SDK holds the handler strongly and calls it on the main thread. For example,
 with your own application coroutine scope and suspending backend client:
 
 ```kotlin

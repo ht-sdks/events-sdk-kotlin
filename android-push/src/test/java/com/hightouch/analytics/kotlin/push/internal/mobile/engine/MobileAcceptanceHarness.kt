@@ -44,6 +44,9 @@ internal class MobileAcceptanceHarness {
     var enabled = true
     var collecting = true
     var providerToken: String? = ORIGINAL
+    var timezone: String? = null
+    var fenceChanges = 0
+        private set
     var answer: (String) -> String? = ::jwt
     var holdAuth = false
     val authRequests = mutableListOf<String>()
@@ -82,7 +85,7 @@ internal class MobileAcceptanceHarness {
     private fun host() = MobileHost(
         enabled = { enabled },
         collection = { collecting },
-        metadata = { buildJsonObject { put("os", "Android") } },
+        metadata = { buildJsonObject { put("os", "Android"); timezone?.let { put("timezone", it) } } },
         heartbeatMillis = DAY,
         auth = auth,
         post = { task -> dispatcher.dispatch(EmptyCoroutineContext) { if (!cuts.dead) task() } },
@@ -96,7 +99,7 @@ internal class MobileAcceptanceHarness {
             providerToken?.let(callback)
         },
         enqueue = { enqueued += it },
-        fenceChanged = {},
+        fenceChanged = { fenceChanges++ },
     )
 
     fun start() {
