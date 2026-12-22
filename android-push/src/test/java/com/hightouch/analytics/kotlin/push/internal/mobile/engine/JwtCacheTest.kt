@@ -1,0 +1,142 @@
+package com.hightouch.analytics.kotlin.push.internal.mobile.engine
+
+import com.hightouch.analytics.kotlin.push.HightouchPushAuthFailure.Disposition
+import com.hightouch.analytics.kotlin.push.HightouchPushAuthFailure.Operation
+import com.hightouch.analytics.kotlin.push.HightouchPushJwtError as Error
+import com.hightouch.analytics.kotlin.push.HightouchPushJwtRequestReason as Reason
+import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class JwtCacheTest {
+    @Test
+    fun setterChecksShapeAndExactSessionWithoutLoggingTokens() = runTest {
+        val f = ConsentFixture(this)
+        assertFalse(f.cache.setJwt("U", "a.b.c"))
+        f.session()
+        assertFalse(f.cache.setJwt("u", "a.b.c"))
+        assertFalse(f.cache.setJwt("U", "a,b.c.d"))
+        assertFalse(f.cache.setJwt("a.b.c", "U"))
+        assertEquals(2, f.reports.size)
+        assertTrue(f.reports.last().contains("swapped"))
+        assertTrue(f.reports.none { "a.b.c" in it })
+        f.answer = { it.onJwt("a.b.c\n") }
+        assertNull(f.cache.link(f.state).initial())
+        assertTrue(f.cache.setJwt("U", "one.two.three"))
+        assertEquals("one.two.three", f.cache.profile(f.state, "U", null).initial())
+        assertNull(f.cache.profile(f.state, "P", null).initial(ask = false))
+        f.cache.clear()
+        assertNull(f.cache.link(f.state).initial(ask = false))
+    }
+
+    @Test
+    fun expiryUsesWallClockAndTimeoutOrThrowKeepsOriginal() = runTest {
+        val f = ConsentFixture(this).apply { session() }
+        val jwt = "h.${Base64Url.encode("""{"exp":161}""".encodeToByteArray())}.s"
+        assertTrue(f.cache.setJwt("U", jwt))
+        assertEquals(jwt, f.cache.link(f.state).initial())
+        assertTrue(f.reasons.isEmpty())
+        f.now = 101_000L
+        f.answer = { throw IllegalStateException(jwt) }
+        assertEquals(jwt, f.cache.link(f.state).initial())
+        assertFalse(f.reports.single().contains(jwt))
+        assertEquals(Reason.Expiring, f.reasons.single())
+        f.answer = {}
+        assertEquals(jwt, f.cache.link(f.state).initial())
+        assertEquals(10_000L, currentTime)
+        f.callbacks.last().onJwt("late.answer.here")
+        f.handler = null
+        assertEquals(jwt, f.cache.link(f.state).initial())
+    }
+
+    @Test
+    fun passiveRetriesRefreshExpiringTokensWithoutRequestingAnInitialToken() = runTest {
+        val f = ConsentFixture(this).apply { session() }
+        assertNull(f.cache.link(f.state).initial(automatic = true, ask = false))
+        assertTrue(f.reasons.isEmpty())
+        val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
+        assertTrue(f.cache.setJwt("U", jwt))
+        f.answer = { it.onJwt("replacement.jwt.value") }
+        assertEquals("replacement.jwt.value", f.cache.link(f.state).initial(automatic = true, ask = false))
+        assertEquals(listOf(Reason.Expiring), f.reasons)
+    }
+
+    @Test
+    fun refreshIsSingleShotAndNeverResendsRejectedValue() = runTest {
+        val f = ConsentFixture(this).apply { session() }
+        f.answer = {
+            it.onJwt("valid.jwt.value")
+            it.onJwt("second.jwt.value")
+        }
+        val attempt = f.cache.link(f.state)
+        val sent = attempt.initial()
+        assertEquals("valid.jwt.value", sent)
+        assertNull(attempt.refresh(Error.EXPIRED, sent))
+        assertNull(attempt.refresh(Error.INVALID, sent))
+        assertEquals(listOf(Reason.Initial, Reason.Rejected(Error.EXPIRED)), f.reasons)
+        assertNull(f.cache.link(f.state).initial(ask = false))
+        assertEquals("valid.jwt.value", f.cache.link(f.state).initial(automatic = true))
+    }
+
+    @Test
+    fun setterWinsOverLateCallbackAndLateRejection() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val attempt = f.cache.link(f.state)
+        val initial = async { attempt.initial() }
+        runCurrent()
+        assertTrue(f.cache.setJwt("U", "new.jwt.value"))
+        f.callbacks.single().onJwt("stale.jwt.value")
+        assertEquals("new.jwt.value", initial.await())
+        assertEquals("new.jwt.value", attempt.refresh(Error.EXPIRED, "old.jwt.value"))
+        assertEquals("new.jwt.value", f.cache.link(f.state).initial())
+        assertEquals(1, f.callbacks.size)
+    }
+
+    @Test
+    fun staleCallbackAndQueuedOperationCannotPopulateNewSession() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val old = f.state
+        val link = async { f.cache.link(old).initial() }
+        runCurrent()
+        f.state = old.copy(sessionId = "again")
+        assertTrue(f.cache.setJwt("U", "current.jwt.value"))
+        f.callbacks.single().onJwt("too.late.now")
+        assertNull(link.await())
+        assertNull(f.cache.profile(old, "U", "stale.jwt.value").initial())
+        assertEquals("current.jwt.value", f.cache.link(f.state).initial())
+    }
+
+    @Test
+    fun queuedMainRequestDoesNotRunAfterTimeout() = runTest {
+        val queue = mutableListOf<() -> Unit>()
+        val f = ConsentFixture(this).apply { session(); post = { queue.add(it) } }
+        assertNull(f.cache.link(f.state).initial())
+        queue.single().invoke()
+        assertTrue(f.reasons.isEmpty())
+    }
+
+    @Test
+    fun noticesRecheckSessionAndGatesAtDelivery() = runTest {
+        val queue = mutableListOf<() -> Unit>()
+        val f = ConsentFixture(this).apply { session(); post = { queue.add(it) } }
+        f.cache.notifyLink(f.state, Error.INVALID)
+        f.cache.notify(f.state, "P", Error.MISSING, Operation.SUBSCRIPTION_UPDATE, true)
+        f.state = f.state.copy(collectionEnabled = false)
+        queue.forEach { it() }
+        assertEquals("P", f.failures.single().userId)
+        assertEquals(Disposition.ACCEPTED_WITH_WARNING, f.failures.single().disposition)
+        f.cache.notify(f.state, "P", Error.EXPIRED, Operation.SUBSCRIPTION_UPDATE, false)
+        f.state = f.state.copy(identityEpoch = 9)
+        queue.last().invoke()
+        assertEquals(1, f.failures.size)
+    }
+}
