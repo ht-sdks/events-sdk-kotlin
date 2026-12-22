@@ -1,5 +1,6 @@
 package com.hightouch.analytics.kotlin.push
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -18,13 +19,24 @@ import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.OsNotificationPermission
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobileBinding
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.android.Analytics as AndroidAnalytics
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.core.emptyJsonObject
-import com.hightouch.analytics.kotlin.core.platform.EnrichmentClosure
 import com.hightouch.analytics.kotlin.core.platform.plugins.setDeviceToken
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -32,43 +44,54 @@ import kotlinx.serialization.json.put
 /**
  * Main entry point for the Hightouch push SDK.
  *
- * Lifecycle (matches the iOS counterpart `HightouchPush.swift`):
- *   1. Host app calls [initialize] once at startup.
- *   2. FCM delivers a token (PR 5 wires this via [HightouchFirebaseMessagingService]). The SDK
- *      forwards it through the upload gate to [register], which persists the token and fires a
- *      `"CEP Push Token Events"` event with `provider_event_type = "registered"`.
- *   3. On login, host app calls [identify] with the user's id. This re-fires the registration
- *      event so the token can be associated with the new user.
- *   4. On logout, host app calls [logout]. The SDK fires `"CEP Push Token Events"` with
- *      `provider_event_type = "disabled"` and resets analytics state.
- *
- * Thread safety: state mutations are synchronized at the entry-point boundary. Identify does a
- * compound read-check-write on the current user id; the synchronization covers that sequence.
+ * Call [initialize] at startup, [identify] on sign-in and [logout] on sign-out. With a
+ * [HightouchPushConfig.mobileRegion] these calls update the Mobile installation independently
+ * of analytics. Without a region the SDK retains the legacy analytics token events.
  */
 @OptIn(InternalHightouchApi::class)
 object HightouchPush {
 
     private const val TAG = "HightouchPush"
 
-    private var _analytics: Analytics? = null
-    private var _config: HightouchPushConfig? = null
-    private var _prefs: PushPreferences? = null
-    private var _currentUserId: String? = null
-    private var _deviceIdStore: DeviceIdStore? = null
-    private var _lifecycleObserver: DefaultLifecycleObserver? = null
-    private var _appContext: Context? = null
-    private var _activityResumeCallbacks: Application.ActivityLifecycleCallbacks? = null
+    private val notConfigured = HightouchPushUnavailableReason.MOBILE_API_NOT_CONFIGURED
+    private val callbacks = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    // Writers serialize intent and analytics changes on this object. Getters never wait for
+    // an intent write, and a missing Mobile ID must never fall back to a legacy ID.
+    private data class Snapshot(
+        val context: Context,
+        val config: HightouchPushConfig,
+        val route: CepRoute,
+        val binding: MobileBinding,
+        val preferences: Lazy<PushPreferences>,
+        val localUserId: String?,
+    ) {
+        val analytics get() = route.analytics
+        val prefs get() = preferences.value
+        override fun toString() = "PushSnapshot"
+    }
+
+    // Both initialize overloads reduce the host context to applicationContext before publication.
+    @SuppressLint("StaticFieldLeak")
+    @Volatile private var snapshot: Snapshot? = null
+    private var preInitToken: String? = null
+    private var warnedSecondaryIdentity = false
+    private var legacyStore: DeviceIdStore? = null
+    @Volatile private var _lifecycleObserver: DefaultLifecycleObserver? = null
+    @Volatile private var _activityResumeCallbacks: Application.ActivityLifecycleCallbacks? = null
     private var _activityResumeApplication: Application? = null
 
-    /** The currently identified user id, or null if none. */
+    /** The desired user. Use [linkState] for the server-confirmed state. */
     @JvmStatic
     val userId: String?
-        @Synchronized get() = _currentUserId
+        get() = snapshot?.let {
+            if (it.binding.mobile && !it.binding.off) it.binding.userId else it.localUserId
+        }
 
     /** The stable anonymous id from the underlying analytics instance. */
     @JvmStatic
     val anonymousId: String
-        @Synchronized get() = analyticsOrError().anonymousId()
+        get() = requireSnapshot().analytics.anonymousId()
 
     /**
      * The most recently registered FCM token, or null if none has been delivered. Useful for
@@ -76,7 +99,20 @@ object HightouchPush {
      */
     @JvmStatic
     val fcmToken: String?
-        @Synchronized get() = _prefs?.token
+        get() = snapshot?.let {
+            // Mobile warms preferences during resolution. Never open them from this getter.
+            if (it.binding.mobile && (it.binding.off || !it.preferences.isInitialized())) null else it.prefs.token
+        }
+
+    /** Current Mobile registration and link state. */
+    @JvmStatic
+    val linkState: HightouchPushLinkState
+        get() = mobileBinding?.linkState ?: HightouchPushLinkState.Unavailable(notConfigured)
+
+    /** Progress and outcome of the last Mobile [wipeData] request. */
+    @JvmStatic
+    val dataDeletionStatus: HightouchPushDataDeletionStatus
+        get() = mobileBinding?.dataDeletionStatus ?: HightouchPushDataDeletionStatus.Unavailable(notConfigured)
 
     /**
      * Intent extra (a JSON object string) carrying the push payload's `customData`, attached to
@@ -99,7 +135,6 @@ object HightouchPush {
      * Use this if the host app is not already using Hightouch Analytics.
      */
     @JvmStatic
-    @Synchronized
     fun initialize(context: Context, writeKey: String, config: HightouchPushConfig) {
         val appContext = context.applicationContext
         val analytics = AndroidAnalytics(writeKey, appContext) {
@@ -123,7 +158,6 @@ object HightouchPush {
      *   [analytics] configuration does not.
      */
     @JvmStatic
-    @Synchronized
     fun initialize(analytics: Analytics, config: HightouchPushConfig) {
         val appContext = (analytics.configuration.application as? Context)?.applicationContext
             ?: error(
@@ -142,28 +176,44 @@ object HightouchPush {
     }
 
     private fun initInternal(analytics: Analytics, config: HightouchPushConfig, appContext: Context) {
-        _analytics = analytics
-        _config = config
-        _appContext = appContext
-        _prefs = PushPreferences(appContext)
-        _currentUserId = analytics.userId()
-        val deviceIdStore = _deviceIdStore ?: DeviceIdStore(appContext).also { _deviceIdStore = it }
-        deviceIdStore.getOrCreate()
-        if (analytics.find(DeviceIdPlugin::class) == null) {
-            analytics.add(DeviceIdPlugin(deviceId = deviceIdStore::getOrCreate))
+        // Do not open credential-encrypted preferences or the legacy file just to decide
+        // whether this process can participate. Bind the callbacks to this initialization.
+        val prefs = lazy { PushPreferences(appContext) }
+        val binding: MobileBinding
+        val pending: String?
+        synchronized(this) {
+            binding = MobileBinding.open(
+                context = appContext,
+                analytics = analytics,
+                config = config,
+                previous = mobileBinding,
+                cachedToken = { prefs.value.token },
+                saveToken = { prefs.value.token = it },
+            )
+            val id: () -> String? = if (binding.mobile) {
+                { binding.deviceId }
+            } else {
+                val store = legacyStore ?: DeviceIdStore(appContext).also { legacyStore = it }
+                store.getOrCreate()
+                store::getOrCreate
+            }
+            val route = CepRoute(analytics, config.appId, id)
+            // A remembered Analytics user is not a Mobile sign-in, even when Mobile is unavailable.
+            val localUserId = if (binding.mobile) null else analytics.userId()
+            snapshot = Snapshot(appContext, config, route, binding, prefs, localUserId)
+            val plugin = analytics.find(DeviceIdPlugin::class)
+            if (plugin == null) analytics.add(DeviceIdPlugin(binding.mobile, id))
+            else plugin.rebind(binding.mobile, id)
+            if (!binding.mobile) prefs.value.token?.let { analytics.setDeviceToken(it) }
+            pending = if (binding.mobile) preInitToken else null
+            preInitToken = null
+            registerForegroundHeartbeat()
+            registerActivityResumeCheck(appContext)
         }
-        // If we have a cached token from a prior process, make it visible on every event.
-        _prefs?.token?.let { analytics.setDeviceToken(it) }
-        // Proactively pull the current FCM token. `onNewToken` only fires on first-mint/rotation,
-        // and that can happen before initialize() runs (FirebaseInitProvider starts FCM before
-        // Application.onCreate; credentials may also be supplied at runtime). In those cases
-        // handleTokenRefresh() already dropped the token and FCM won't call again until the next
-        // rotation. getToken() recovers the already-minted token regardless of timing. This is the
-        // process-start (incl. background-start) leg of the upload heartbeat.
-        fetchCurrentFcmToken()
-        registerForegroundHeartbeat()
-        registerActivityResumeCheck(appContext)
-        config.messages?.let { HightouchMessages.initialize(analytics, appContext, it) }
+        // start also rebinds messages. Never enter the messages coordinator under our monitor.
+        if (binding !== mobileBinding) return
+        binding.start(pending)
+        if (!binding.mobile) fetchCurrentFcmToken(binding)
     }
 
     // The Android 13+ permission dialog pauses the activity without triggering a new process onStart.
@@ -194,14 +244,10 @@ object HightouchPush {
         _activityResumeApplication = application
     }
 
-    private fun currentNotificationPermission(): OsNotificationPermission? =
-        _appContext?.let(OsNotificationPermission::read)
-
     /**
      * Observe app foreground transitions so the token-upload heartbeat also fires when a
      * long-lived process is brought back to the foreground past the TTL — not only on cold start.
-     * The re-upload stays gated by [shouldUploadToken] (via [fetchCurrentFcmToken]), so foregrounds
-     * within the interval are no-ops.
+     * Only legacy uploads go through [shouldUploadToken].
      *
      * Idempotent — only the first call registers. Registration is posted to the main thread
      * because [ProcessLifecycleOwner] requires it, regardless of which thread called [initialize].
@@ -210,38 +256,38 @@ object HightouchPush {
         if (_lifecycleObserver != null) return
         val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                fetchCurrentFcmToken()
+                if (_lifecycleObserver !== this) return
+                val binding = mobileBinding ?: return
+                binding.foreground()
+                if (!binding.mobile) fetchCurrentFcmToken(binding)
             }
         }
         _lifecycleObserver = observer
         Handler(Looper.getMainLooper()).post {
-            ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
+            if (_lifecycleObserver === observer) ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
         }
     }
 
-    /**
-     * Fetch the current FCM token and [register] it when the token has changed or the re-upload
-     * heartbeat has elapsed (see [shouldUploadToken]). Complements
-     * [HightouchFirebaseMessagingService.onNewToken], which only covers first-mint/rotation; this
-     * covers the steady state and late initialization.
-     */
-    private fun fetchCurrentFcmToken() {
+    /** Legacy only. Mobile manages its own token fetches. */
+    private fun fetchCurrentFcmToken(binding: MobileBinding) {
+        val current = snapshot ?: return
+        if (current.binding !== binding || binding.mobile) return
         val messaging = try {
             FirebaseMessaging.getInstance()
-        } catch (e: IllegalStateException) {
+        } catch (_: IllegalStateException) {
             // The default FirebaseApp isn't initialized — e.g. no google-services config, or
             // credentials are supplied at runtime and FirebaseApp.initializeApp hasn't run yet.
             // Don't crash the host app; onNewToken will deliver the token once Firebase is up.
-            Log.w(TAG, "FirebaseApp not initialized; skipping FCM token fetch", e)
+            Log.w(TAG, "FirebaseApp not initialized; skipping FCM token fetch")
             return
         }
-        val tokenAtFetchStart = _prefs?.token
+        val tokenAtFetchStart = current.prefs.token
         messaging.token
             .addOnSuccessListener { token ->
-                if (!token.isNullOrBlank()) registerFetchedTokenIfDue(token, tokenAtFetchStart)
+                if (!token.isNullOrBlank()) registerFetchedTokenIfDue(token, tokenAtFetchStart, binding)
             }
-            .addOnFailureListener { e ->
-                Log.w(TAG, "Failed to fetch FCM token on init", e)
+            .addOnFailureListener {
+                Log.w(TAG, "Failed to fetch FCM token on init")
             }
     }
 
@@ -252,38 +298,69 @@ object HightouchPush {
      * in [shouldUploadToken] would re-register the dead token. Drop the snapshot instead — the
      * next fetch (foreground/cold start) re-syncs if anything was missed.
      */
-    @Synchronized
     @VisibleForTesting
-    internal fun registerFetchedTokenIfDue(token: String, tokenAtFetchStart: String?) {
-        if (_prefs?.token != tokenAtFetchStart) return
-        registerIfDue(token)
+    @JvmSynthetic
+    internal fun registerFetchedTokenIfDue(
+        token: String,
+        tokenAtFetchStart: String?,
+        binding: MobileBinding? = mobileBinding,
+    ) {
+        observeToken(token, TokenSource.LEGACY_FETCH, binding, tokenAtFetchStart)
     }
 
-    // Token fetches and activity resumes can race, so check and register under the same lock.
-    @Synchronized
-    internal fun registerIfDue(token: String): Boolean {
-        val prefs = _prefs ?: return false
-        val analytics = _analytics ?: return false
-        // Keep rotated tokens locally even when collection is off.
-        if ((!analytics.enabled || !analytics.dataCollectionEnabled) && token == prefs.token) {
-            return false
+    @VisibleForTesting
+    internal fun registerIfDue(token: String): Boolean = observeToken(token, TokenSource.CACHE)
+
+    /** Register an FCM token just obtained from Firebase. Do not pass a cached token here. */
+    @JvmStatic
+    fun register(token: String) {
+        onProviderToken(token, explicit = true)
+    }
+
+    @JvmSynthetic
+    internal fun onProviderToken(token: String, explicit: Boolean = false) {
+        observeToken(token, if (explicit) TokenSource.HOST else TokenSource.FCM)
+    }
+
+    private enum class TokenSource { HOST, FCM, CACHE, LEGACY_FETCH }
+
+    private fun observeToken(
+        token: String,
+        source: TokenSource,
+        fetchBinding: MobileBinding? = null,
+        tokenAtFetchStart: String? = null,
+    ): Boolean {
+        val current: Snapshot
+        synchronized(this) {
+            current = snapshot ?: run {
+                check(source != TokenSource.HOST) { "[HightouchPush] Call initialize() before register()." }
+                if (source == TokenSource.FCM && MobileValidation.token(token)) preInitToken = token
+                return false
+            }
+            val binding = current.binding
+            if (binding.mobile) {
+                when (source) {
+                    TokenSource.FCM, TokenSource.HOST -> binding.provider(token, source == TokenSource.HOST)
+                    TokenSource.CACHE -> binding.wake()
+                    TokenSource.LEGACY_FETCH -> Unit
+                }
+                return false
+            }
+            if (source == TokenSource.LEGACY_FETCH &&
+                (binding !== fetchBinding || current.prefs.token != tokenAtFetchStart)
+            ) return false
+            val changed = token != current.prefs.token
+            if (!current.registerLegacy(token, force = source == TokenSource.HOST)) return false
+            if (!changed || current.localUserId == null ||
+                !current.analytics.enabled || !current.analytics.dataCollectionEnabled
+            ) return true
         }
-        val intervalMillis = _config?.tokenUploadIntervalMillis
-            ?: HightouchPushConfig.DEFAULT_TOKEN_UPLOAD_INTERVAL_MILLIS
-        if (shouldUploadToken(
-                incomingToken = token,
-                lastUploadedToken = prefs.token,
-                lastUploadedAtMillis = prefs.lastUploadedAtMillis,
-                nowMillis = System.currentTimeMillis(),
-                intervalMillis = intervalMillis,
-                permissionChanged = currentNotificationPermission()?.wireValue !=
-                    prefs.lastReportedNotificationPermission,
-            )
-        ) {
-            register(token)
-            return true
+        // A launch sync that ran before this token arrived needs to be retried.
+        if (snapshot === current && HightouchMessages.isInitialized) {
+            current.analytics.flush()
+            HightouchMessages.deviceTokenDidChange()
         }
-        return false
+        return true
     }
 
     // A backwards clock change must not suppress the heartbeat until the clock catches up.
@@ -301,33 +378,34 @@ object HightouchPush {
             nowMillis < lastUploadedAtMillis ||
             (nowMillis - lastUploadedAtMillis) >= intervalMillis
 
-    /**
-     * Register an FCM token. Called by [HightouchFirebaseMessagingService] when FCM delivers
-     * a token via `onNewToken`, and by [identify] on user switch.
-     *
-     * Persists the token, attaches it to all subsequent events via `context.device.token`, and
-     * fires the `"CEP Push Token Events"` event with `provider_event_type = "registered"`. A new
-     * token for an identified user also flushes that event and syncs messages, as [identify] does.
-     */
-    @JvmStatic
-    @Synchronized
-    fun register(token: String) {
-        val prefs = _prefs ?: error("[HightouchPush] Call initialize() before register().")
-        val analytics = analyticsOrError()
-        val permission = currentNotificationPermission()
-        val previousToken = prefs.token
+    /** Called under the facade monitor; never promotes a cached token to provider evidence. */
+    private fun Snapshot.registerLegacy(token: String, force: Boolean): Boolean {
+        if (binding.mobile) return false
+        if (!force && (!analytics.enabled || !analytics.dataCollectionEnabled) && token == prefs.token) {
+            return false
+        }
+        val permission = OsNotificationPermission.read(context)
+        if (!force && !shouldUploadToken(
+                incomingToken = token,
+                lastUploadedToken = prefs.token,
+                lastUploadedAtMillis = prefs.lastUploadedAtMillis,
+                nowMillis = System.currentTimeMillis(),
+                intervalMillis = config.tokenUploadIntervalMillis,
+                permissionChanged = permission.wireValue != prefs.lastReportedNotificationPermission,
+            )
+        ) return false
         prefs.token = token
         analytics.setDeviceToken(token)
         // User info is applied to events asynchronously; stamp the userId captured now so a
         // concurrent identify/reset can't attribute this event to the wrong user.
-        val capturedUserId = _currentUserId
+        val capturedUserId = localUserId
         CepEventTracking.track(
             name = CepEventTracking.PUSH_TOKEN_EVENTS,
             properties = buildJsonObject {
                 put("provider_event_type", CepEventTracking.TOKEN_REGISTERED)
                 put("token", token)
                 put("platform", "android")
-                permission?.let { put(OsNotificationPermission.PROPERTY, it.wireValue) }
+                permission.let { put(OsNotificationPermission.PROPERTY, it.wireValue) }
             },
             enrichment = { event ->
                 event?.also { e -> e.userId = capturedUserId.orEmpty() }
@@ -335,87 +413,145 @@ object HightouchPush {
         )
         if (analytics.enabled && analytics.dataCollectionEnabled) {
             prefs.lastUploadedAtMillis = System.currentTimeMillis()
-            prefs.lastReportedNotificationPermission = permission?.wireValue
+            prefs.lastReportedNotificationPermission = permission.wireValue
         } else {
             // Retry on the next heartbeat because analytics dropped the event.
             prefs.lastUploadedAtMillis = 0L
             prefs.lastReportedNotificationPermission = null
         }
-        // A sync that ran before this token arrived (e.g. the launch sync on a fresh install,
-        // racing the token fetch) skipped the fetch for want of one, and nothing else retries it
-        // while foreground sync is off. [identify] re-registers an unchanged token and syncs
-        // itself, so it doesn't land here; an anonymous user's inbox is always empty.
-        if (
-            token != previousToken &&
-            capturedUserId != null &&
-            analytics.enabled &&
-            analytics.dataCollectionEnabled &&
-            HightouchMessages.isInitialized
-        ) {
-            analytics.flush()
-            HightouchMessages.deviceTokenDidChange()
-        }
+        return true
     }
 
-    /**
-     * Identify the current user, optionally recording [traits] about them.
-     *
-     * Beyond `analytics.identify(userId, traits)`, this:
-     *  1. Re-fires the `"registered"` token event (if a token has already been delivered) so the
-     *     token can be associated with the new user.
-     *  2. Detects user-switch — if a different user was previously identified, calls [logout]
-     *     first to cleanly disassociate the old user's token. This also resets analytics
-     *     state (which generates a new anonymous id).
-     *  3. After that re-association, flushes it and syncs messages for the new user, whose inbox
-     *     the gateway can't serve until the token is linked. See [HightouchMessages].
-     */
+    /** Sign in locally and request the push link without waiting for confirmation. */
     @JvmStatic
     @JvmOverloads
-    @Synchronized
     fun identify(userId: String, traits: JsonObject = emptyJsonObject) {
-        val current = _currentUserId
-        if (current != null && current != userId) {
-            logout()
+        val next = synchronized(this) {
+            val current = requireSnapshot()
+            if (current.binding.mobile) {
+                current.identifyMobile(userId, traits, null)
+                return
+            }
+            val changed = current.localUserId != userId
+            if (changed) current.logoutLegacy()
+            val updated = current.copy(localUserId = userId)
+            snapshot = updated
+            updated.analytics.identify(userId, traits)
+            val uploaded = updated.prefs.token?.let { updated.registerLegacy(it, force = changed) } == true
+            if (uploaded && updated.analytics.enabled && updated.analytics.dataCollectionEnabled) {
+                updated.analytics.flush()
+            }
+            updated
         }
-        _currentUserId = userId
-        val analytics = analyticsOrError()
+        if (snapshot === next) HightouchMessages.identityDidChange()
+    }
+
+    /** Called under the facade monitor. Only an unavailable binding can be in another process. */
+    private fun Snapshot.warnIfSecondaryProcess() {
+        if (!warnedSecondaryIdentity && binding.off && !MobilePlatform(context).isMainProcess()) {
+            warnedSecondaryIdentity = true
+            Log.w(TAG, "Call push identify, logout and wipeData in the main process.")
+        }
+    }
+
+    /** Caller holds the monitor. Validate both inputs before changing either identity. */
+    private fun Snapshot.identifyMobile(
+        userId: String,
+        traits: JsonObject,
+        jwt: String?,
+    ): Deferred<HightouchPushIdentifyResult> {
+        warnIfSecondaryProcess()
+        if (!MobileValidation.userId(userId)) {
+            return CompletableDeferred(HightouchPushIdentifyResult.Unavailable(HightouchPushUnavailableReason.INVALID_USER_ID))
+        }
+        if (jwt != null && !MobileValidation.jwt(jwt)) {
+            return CompletableDeferred(HightouchPushIdentifyResult.AuthenticationFailed(HightouchPushJwtError.INVALID))
+        }
+        val previous = binding.userId
+        val previousAnalyticsUser = localUserId ?: analytics.userId()
+        val result = binding.identify(userId, jwt)
+        // A new link-intent replaces the previous link. Public logout would cancel this session.
+        if ((previous != null && previous != userId) ||
+            (previousAnalyticsUser != null && previousAnalyticsUser != userId)
+        ) {
+            analytics.reset()
+        }
         analytics.identify(userId, traits)
-        // Re-fire the token event so the new user shows up on the registration. When the user is
-        // unchanged (e.g. an app that identifies on every launch), go through the heartbeat gate
-        // instead so repeat identifies don't emit duplicate "registered" events.
-        val uploaded = _prefs?.token?.let { if (current != userId) { register(it); true } else registerIfDue(it) } ?: false
-        // The messages sync needs the gateway to have linked the token to this user, so it starts
-        // only after the re-registration is tracked and flushed. It doesn't wait for the upload
-        // itself, which has no completion signal, and a logout (above) never syncs: the new
-        // anonymous id's inbox is always empty.
-        if (uploaded && analytics.enabled && analytics.dataCollectionEnabled) analytics.flush()
-        HightouchMessages.identityDidChange()
+        snapshot = copy(localUserId = userId)
+        binding.wake()
+        return result
+    }
+
+    /** Supply a JWT for the current push session. The JWT is kept in memory only. */
+    @JvmStatic
+    fun setJwt(userId: String, jwt: String): Unit = synchronized(this) {
+        val binding = mobileBinding ?: return
+        if (binding.mobile) binding.setJwt(userId, jwt)
     }
 
     /**
-     * Log out the current user.
-     *
-     * Fires `"CEP Push Token Events"` with `provider_event_type = "disabled"` so this token is
-     * disassociated from the user, then resets analytics state. A no-op when no user
-     * is identified.
+     * Sign in and wait for the first Mobile link result. Pass null to use the auth handler.
+     * [HightouchPushIdentifyResult.ReusedLink] does not verify the supplied JWT.
      */
+    @JvmSynthetic
+    suspend fun identify(userId: String, jwt: String?): HightouchPushIdentifyResult =
+        identify(userId, emptyJsonObject, jwt)
+
+    /** Cancelling the wait does not undo the sign-in or cancel the engine's work. */
+    @JvmSynthetic
+    suspend fun identify(userId: String, traits: JsonObject, jwt: String?): HightouchPushIdentifyResult {
+        currentCoroutineContext().ensureActive()
+        val result = synchronized(this) {
+            val current = snapshot
+            if (current == null || !current.binding.mobile) {
+                return HightouchPushIdentifyResult.Unavailable(notConfigured)
+            }
+            current.identifyMobile(userId, traits, jwt)
+        }
+        return result.await()
+    }
+
     @JvmStatic
-    @Synchronized
-    fun logout() {
-        val outgoingUserId = _currentUserId ?: return
-        val analytics = analyticsOrError()
+    fun identify(
+        userId: String,
+        jwt: String?,
+        callback: HightouchPushCallback<HightouchPushIdentifyResult>,
+    ) = identify(userId, emptyJsonObject, jwt, callback)
+
+    @JvmStatic
+    fun identify(
+        userId: String,
+        traits: JsonObject,
+        jwt: String?,
+        callback: HightouchPushCallback<HightouchPushIdentifyResult>,
+    ) = deliver(callback) { identify(userId, traits, jwt) }
+
+    /** Reset local identity and request an unlink, including while collection is paused. */
+    @JvmStatic
+    fun logout(): Unit = synchronized(this) {
+        val current = snapshot ?: return
+        if (!current.binding.mobile) return current.logoutLegacy()
+        current.warnIfSecondaryProcess()
+        val reset = current.binding.userId != null || current.localUserId != null || current.analytics.userId() != null
+        current.binding.logout()
+        if (reset) current.clearLocalUser()
+        current.binding.wake()
+    }
+
+    private fun Snapshot.logoutLegacy() {
+        val outgoingUserId = localUserId ?: return
         // Capture identity before reset(): reset swaps in a new anonymousId immediately, while
         // the event is attributed asynchronously — without the explicit stamp below, the
         // "disabled" event usually lands under the post-reset anonymous user.
         val outgoingAnonymousId = analytics.anonymousId()
-        _prefs?.token?.let { token ->
+        prefs.token?.let { token ->
             CepEventTracking.track(
                 name = CepEventTracking.PUSH_TOKEN_EVENTS,
                 properties = buildJsonObject {
                     put("provider_event_type", CepEventTracking.TOKEN_DISABLED)
                     put("token", token)
                     put("userId", outgoingUserId)
-                    currentNotificationPermission()?.let {
+                    OsNotificationPermission.read(context).let {
                         put(OsNotificationPermission.PROPERTY, it.wireValue)
                     }
                 },
@@ -427,11 +563,11 @@ object HightouchPush {
                 },
             )
         }
-        clearLocalUser(analytics)
+        clearLocalUser()
     }
 
-    private fun clearLocalUser(analytics: Analytics) {
-        _currentUserId = null
+    private fun Snapshot.clearLocalUser() {
+        snapshot = copy(localUserId = null)
         analytics.reset()
     }
 
@@ -440,26 +576,33 @@ object HightouchPush {
      * out locally. Use it when the user asks for their data to be removed; use
      * [setDataCollectionEnabled] with `false` to only pause collection and keep the user.
      *
-     * Fires `"CEP Push Token Events"` with `provider_event_type = "deleted"` (bypassing the data
-     * collection gate) when a device id or FCM token is available, then resets analytics state as
-     * [logout] does. Unlike [logout] it also runs when no user is identified.
-     *
-     * The device id and the stored FCM token are kept. To resume, call [setDataCollectionEnabled]
-     * with `true` and then [identify].
+     * In Mobile mode the obligation survives restarts; see [dataDeletionStatus]. Re-enrollment
+     * requires collection to be enabled again and a fresh provider token. Legacy mode keeps the
+     * device ID and uses the legacy deleted event.
      */
     @JvmStatic
-    @Synchronized
-    fun wipeData() {
-        val analytics = analyticsOrError()
-        val prefs = _prefs ?: error("[HightouchPush] Call initialize() before wipeData().")
-        analytics.dataCollectionEnabled = false
-        // Capture identity before the reset below: it swaps in a new anonymousId immediately,
-        // while the event is attributed asynchronously.
-        val outgoingUserId = _currentUserId
-        val outgoingAnonymousId = analytics.anonymousId()
+    fun wipeData(): Unit = synchronized(this) {
+        val current = requireSnapshot()
+        val binding = current.binding
+        if (binding.mobile) {
+            current.warnIfSecondaryProcess()
+            binding.wipe()
+        }
+        current.analytics.dataCollectionEnabled = false
+        if (!binding.mobile) {
+            current.deleteLegacy()
+            current.prefs.lastUploadedAtMillis = 0L
+            current.prefs.lastReportedNotificationPermission = null
+        }
+        current.clearLocalUser()
+        if (binding.mobile) binding.wake()
+    }
+
+    private fun Snapshot.deleteLegacy() {
+        val outgoingUserId = localUserId
         val token = prefs.token
-        val deviceId = cepDeviceId
-        if (analytics.enabled && (deviceId != null || token != null)) {
+        if (analytics.enabled && (token != null || route.deviceId() != null)) {
+            val outgoingAnonymousId = analytics.anonymousId()
             CepEventTracking.track(
                 name = CepEventTracking.PUSH_TOKEN_EVENTS,
                 properties = buildJsonObject {
@@ -478,9 +621,6 @@ object HightouchPush {
             )
             analytics.flush()
         }
-        clearLocalUser(analytics)
-        prefs.lastUploadedAtMillis = 0L
-        prefs.lastReportedNotificationPermission = null
     }
 
     /**
@@ -488,10 +628,10 @@ object HightouchPush {
      * Does nothing before [initialize] or without an FCM token.
      */
     @JvmStatic
-    @Synchronized
-    fun refreshNotificationPermission() {
-        val token = _prefs?.token ?: return
-        registerIfDue(token)
+    fun refreshNotificationPermission(): Unit = synchronized(this) {
+        val current = snapshot ?: return
+        if (current.binding.mobile) current.binding.wake()
+        else current.prefs.token?.let { current.registerLegacy(it, force = false) }
     }
 
     /**
@@ -501,7 +641,7 @@ object HightouchPush {
      */
     @JvmStatic
     val isDataCollectionEnabled: Boolean
-        @Synchronized get() = analyticsOrError().dataCollectionEnabled
+        get() = requireSnapshot().analytics.dataCollectionEnabled
 
     /**
      * Turn data collection on or off, typically from a consent prompt. The choice is stored on the
@@ -509,9 +649,8 @@ object HightouchPush {
      * launch. Calling it again with the same value does nothing, so it is safe to call on every
      * launch with the current consent answer.
      *
-     * While off, no event leaves the device and embedded messages are not fetched. Events tracked
-     * before the switch still upload. [identify], [logout] and the FCM token are still recorded
-     * locally, and the user and anonymous id are kept.
+     * While off, new analytics events and embedded message fetches stop. Events queued earlier
+     * still upload. Mobile logout, deletion and unsubscribe work may still run.
      *
      * Turning it on registers the FCM token again, for the current user if one is identified.
      *
@@ -519,91 +658,205 @@ object HightouchPush {
      * [wipeData] asks Hightouch to delete it.
      */
     @JvmStatic
-    @Synchronized
     fun setDataCollectionEnabled(enabled: Boolean) {
-        val analytics = analyticsOrError()
-        val wasEnabled = analytics.dataCollectionEnabled
-        analytics.dataCollectionEnabled = enabled
-        if (!enabled || wasEnabled) return
-        // Registrations, identifies and logouts made while off were dropped, so send the current
-        // state rather than waiting for the heartbeat.
-        _prefs?.token?.let { token ->
-            register(token)
-            analytics.flush()
+        val current = synchronized(this) {
+            val state = requireSnapshot()
+            val analytics = state.analytics
+            val binding = state.binding
+            val changed = enabled != analytics.dataCollectionEnabled
+            if (changed && binding.mobile) binding.collection(enabled)
+            analytics.dataCollectionEnabled = enabled
+            if (binding.mobile) binding.wake()
+            if (!enabled || !changed) return
+            if (!binding.mobile) state.prefs.token?.let { token ->
+                if (state.registerLegacy(token, force = true)) analytics.flush()
+            }
+            state
         }
-        HightouchMessages.dataCollectionDidEnable()
+        if (snapshot === current) HightouchMessages.dataCollectionDidEnable()
     }
 
-    /** Lets entry points bail out instead of hitting the `analyticsOrError()` failure before [initialize]. */
-    internal val isInitialized: Boolean @Synchronized get() = _analytics != null
+    /** Read a profile's subscription and the version to present with an update. */
+    @JvmSynthetic
+    suspend fun getSubscription(
+        pkid: String,
+        topicId: String,
+        jwt: String? = null,
+    ): HightouchPushSubscriptionResult = consent(pkid, topicId, jwt = jwt)
+
+    @JvmStatic
+    @JvmOverloads
+    fun getSubscription(
+        pkid: String,
+        topicId: String,
+        jwt: String? = null,
+        callback: HightouchPushCallback<HightouchPushSubscriptionResult>,
+    ) = deliver(callback) { getSubscription(pkid, topicId, jwt) }
+
+    /** Obtain a version for a profile update without reading the current choice. */
+    @JvmSynthetic
+    suspend fun prepareSubscriptionUpdate(
+        pkid: String,
+        topicId: String,
+        jwt: String? = null,
+    ): HightouchPushSubscriptionResult = consent(pkid, topicId, prepare = true, jwt = jwt)
+
+    @JvmStatic
+    @JvmOverloads
+    fun prepareSubscriptionUpdate(
+        pkid: String,
+        topicId: String,
+        jwt: String? = null,
+        callback: HightouchPushCallback<HightouchPushSubscriptionResult>,
+    ) = deliver(callback) { prepareSubscriptionUpdate(pkid, topicId, jwt) }
+
+    /** Apply the choice made against [version]. The SDK never substitutes a newer version. */
+    @JvmSynthetic
+    suspend fun updateSubscription(
+        pkid: String,
+        topicId: String,
+        status: HightouchPushSubscriptionStatus,
+        version: HightouchPushConsentVersion?,
+        jwt: String? = null,
+    ): HightouchPushSubscriptionResult = consent(pkid, topicId, status = status, version = version, jwt = jwt)
+
+    @JvmStatic
+    @JvmOverloads
+    fun updateSubscription(
+        pkid: String,
+        topicId: String,
+        status: HightouchPushSubscriptionStatus,
+        version: HightouchPushConsentVersion?,
+        jwt: String? = null,
+        callback: HightouchPushCallback<HightouchPushSubscriptionResult>,
+    ) = deliver(callback) { updateSubscription(pkid, topicId, status, version, jwt) }
+
+    /** Read a guest subscription for this installation. */
+    @JvmSynthetic
+    suspend fun getGuestSubscription(topicId: String): HightouchPushSubscriptionResult =
+        consent(null, topicId)
+
+    @JvmStatic
+    fun getGuestSubscription(
+        topicId: String,
+        callback: HightouchPushCallback<HightouchPushSubscriptionResult>,
+    ) = deliver(callback) { getGuestSubscription(topicId) }
+
+    /** Change a guest subscription using the version from [getGuestSubscription]. */
+    @JvmSynthetic
+    suspend fun updateGuestSubscription(
+        topicId: String,
+        status: HightouchPushSubscriptionStatus,
+        version: HightouchPushConsentVersion?,
+    ): HightouchPushSubscriptionResult = consent(null, topicId, status = status, version = version)
+
+    @JvmStatic
+    fun updateGuestSubscription(
+        topicId: String,
+        status: HightouchPushSubscriptionStatus,
+        version: HightouchPushConsentVersion?,
+        callback: HightouchPushCallback<HightouchPushSubscriptionResult>,
+    ) = deliver(callback) { updateGuestSubscription(topicId, status, version) }
+
+    private suspend fun consent(
+        pkid: String?,
+        topicId: String,
+        prepare: Boolean = false,
+        status: HightouchPushSubscriptionStatus? = null,
+        version: HightouchPushConsentVersion? = null,
+        jwt: String? = null,
+    ): HightouchPushSubscriptionResult {
+        currentCoroutineContext().ensureActive()
+        val binding = mobileBinding
+        if (binding == null || !binding.mobile) return HightouchPushSubscriptionResult.Unavailable(notConfigured)
+        return binding.consent(pkid, topicId, prepare, status, version, jwt)
+    }
+
+    private fun <T> deliver(callback: HightouchPushCallback<T>, operation: suspend () -> T) {
+        // In particular, a callback identify must write its intent *before* returning. Post
+        // even immediate answers so host code never runs inline under a facade/store lock.
+        callbacks.launch(start = CoroutineStart.UNDISPATCHED) {
+            val result = operation()
+            Handler(Looper.getMainLooper()).post { callback.onResult(result) }
+        }
+    }
+
+    internal val isInitialized: Boolean get() = snapshot != null
+
+    @get:JvmSynthetic
+    internal val mobileBinding: MobileBinding? get() = snapshot?.binding
+
+    @get:JvmSynthetic
+    internal val cepRoute: CepRoute? get() = snapshot?.route
 
     /** Internal accessor for [CepEventTracking] to fetch the active analytics instance. */
-    internal val cepAnalytics: Analytics? @Synchronized get() = _analytics
+    internal val cepAnalytics: Analytics? get() = cepRoute?.analytics
 
     /** Internal accessor for [CepEventTracking] to read the configured app id. */
-    internal val cepAppId: String @Synchronized get() = _config?.appId.orEmpty()
+    internal val cepAppId: String get() = cepRoute?.appId.orEmpty()
 
     /**
      * Internal accessor for [CepEventTracking] to read this install's device id, or `null` while
      * the stored file cannot be read. Unlike the user and the token, it is unaffected by
      * [identify] and [logout].
      */
-    internal val cepDeviceId: String? @Synchronized get() = _deviceIdStore?.getOrCreate()
+    internal val cepDeviceId: String? get() = cepRoute?.deviceId?.invoke()
 
     /** Internal accessor for silent-push delivery to read the configured listener. */
     internal val cepSilentPushListener: HightouchSilentPushListener?
-        @Synchronized get() = _config?.silentPushListener
+        get() = configForRouting?.silentPushListener
 
     /** Internal accessor for notification rendering to read the configured channel id. */
-    internal val cepChannelId: String? @Synchronized get() = _config?.notificationChannelId
+    internal val cepChannelId: String? get() = configForRouting?.notificationChannelId
 
     /** Internal accessor for notification rendering to read the configured small icon. */
-    internal val cepSmallIconResId: Int? @Synchronized get() = _config?.smallIconResId
+    internal val cepSmallIconResId: Int? get() = configForRouting?.smallIconResId
 
     /** Internal accessor for notification rendering to read the configured accent color. */
-    internal val cepColorResId: Int? @Synchronized get() = _config?.notificationColorResId
+    internal val cepColorResId: Int? get() = configForRouting?.notificationColorResId
 
     /**
      * Internal accessor for the action router. Defaults to true when no config is set so a tap
      * arriving before (re)initialization still opens the app.
      */
-    internal val cepAutoLaunchApp: Boolean @Synchronized get() = _config?.autoLaunchApp ?: true
+    internal val cepAutoLaunchApp: Boolean get() = configForRouting?.autoLaunchApp ?: true
 
     /** Internal accessor exposing the full config to the action router. */
-    internal val configForRouting: HightouchPushConfig? @Synchronized get() = _config
+    internal val configForRouting: HightouchPushConfig? get() = snapshot?.config
 
-    private fun analyticsOrError(): Analytics =
-        _analytics ?: error("[HightouchPush] Call initialize() before using the SDK.")
+    private fun requireSnapshot(): Snapshot =
+        snapshot ?: error("[HightouchPush] Call initialize() before using the SDK.")
 
     /** True once the process-foreground heartbeat observer has been registered. */
     @VisibleForTesting
     internal val hasForegroundHeartbeatObserver: Boolean
-        @Synchronized get() = _lifecycleObserver != null
+        get() = _lifecycleObserver != null
 
     @VisibleForTesting
+    @get:JvmSynthetic
     internal val hasActivityResumeCheck: Boolean
-        @Synchronized get() = _activityResumeCallbacks != null
+        get() = _activityResumeCallbacks != null
 
     @VisibleForTesting
-    @Synchronized
     internal fun resetForTesting() {
-        _analytics?.let { a -> a.find(DeviceIdPlugin::class)?.let(a::remove) }
-        _analytics = null
-        _config = null
-        _prefs = null
-        _currentUserId = null
-        _deviceIdStore = null
-        _appContext = null
-        _activityResumeCallbacks?.let { _activityResumeApplication?.unregisterActivityLifecycleCallbacks(it) }
-        _activityResumeCallbacks = null
-        _activityResumeApplication = null
-        _lifecycleObserver?.let { observer ->
-            try {
-                ProcessLifecycleOwner.get().lifecycle.removeObserver(observer)
-            } catch (_: Throwable) {
-                // ProcessLifecycleOwner may be uninitialized in a bare test env; ignore.
+        val previous = synchronized(this) {
+            val current = snapshot
+            snapshot = null
+            preInitToken = null
+            warnedSecondaryIdentity = false
+            legacyStore = null
+            current?.analytics?.let { a -> a.find(DeviceIdPlugin::class)?.let(a::remove) }
+            _activityResumeCallbacks?.let { _activityResumeApplication?.unregisterActivityLifecycleCallbacks(it) }
+            _activityResumeCallbacks = null
+            _activityResumeApplication = null
+            _lifecycleObserver?.let { observer ->
+                _lifecycleObserver = null
+                val remove = Runnable { ProcessLifecycleOwner.get().lifecycle.removeObserver(observer) }
+                if (Looper.myLooper() == Looper.getMainLooper()) remove.run()
+                else Handler(Looper.getMainLooper()).post(remove)
             }
+            current?.binding
         }
-        _lifecycleObserver = null
+        previous?.close()
     }
 }

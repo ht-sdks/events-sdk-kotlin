@@ -16,7 +16,7 @@ import com.hightouch.analytics.kotlin.push.notification.HightouchNotificationPre
  * integration patterns are supported:
  *
  *  - **No host-app FMS** — the host app does nothing. Our service receives FCM callbacks and
- *    forwards to [HightouchPush.register] / [HightouchNotificationPresenter.handle].
+ *    forwards to [handleTokenRefresh] / [HightouchNotificationPresenter.handle].
  *
  *  - **Host-app FMS** — the host app's service receives the callbacks first. The host calls
  *    [handleTokenRefresh] and [handleMessageReceived] to forward to us. [handleMessageReceived]
@@ -36,14 +36,12 @@ class HightouchFirebaseMessagingService : FirebaseMessagingService() {
     companion object {
 
         /**
-         * Forward an FCM token refresh to the Hightouch SDK. Routed through the upload gate so a
-         * redelivered unchanged token doesn't emit a duplicate "registered" event; a genuinely
-         * new token always passes the gate. No-op if the SDK has not been initialized yet — the
-         * token fetch in `initialize()` recovers the token in that case.
+         * Forward a fresh token from FCM, not a value read from local storage. Before
+         * initialization the latest token is held in memory for Mobile registration.
          */
         @JvmStatic
         fun handleTokenRefresh(token: String) {
-            HightouchPush.registerIfDue(token)
+            HightouchPush.onProviderToken(token)
         }
 
         /**
