@@ -14,6 +14,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.google.firebase.messaging.FirebaseMessaging
 import com.hightouch.analytics.kotlin.push.internal.CustomDataJson
+import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import com.hightouch.analytics.kotlin.push.internal.DeviceIdStore
 import com.hightouch.analytics.kotlin.push.internal.OsNotificationPermission
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
@@ -146,10 +147,11 @@ object HightouchPush {
         _appContext = appContext
         _prefs = PushPreferences(appContext)
         _currentUserId = analytics.userId()
-        if (_deviceIdStore == null) {
-            _deviceIdStore = DeviceIdStore(appContext)
+        val deviceIdStore = _deviceIdStore ?: DeviceIdStore(appContext).also { _deviceIdStore = it }
+        deviceIdStore.getOrCreate()
+        if (analytics.find(DeviceIdPlugin::class) == null) {
+            analytics.add(DeviceIdPlugin(deviceId = deviceIdStore::getOrCreate))
         }
-        _deviceIdStore?.getOrCreate()
         // If we have a cached token from a prior process, make it visible on every event.
         _prefs?.token?.let { analytics.setDeviceToken(it) }
         // Proactively pull the current FCM token. `onNewToken` only fires on first-mint/rotation,
@@ -585,6 +587,7 @@ object HightouchPush {
     @VisibleForTesting
     @Synchronized
     internal fun resetForTesting() {
+        _analytics?.let { a -> a.find(DeviceIdPlugin::class)?.let(a::remove) }
         _analytics = null
         _config = null
         _prefs = null

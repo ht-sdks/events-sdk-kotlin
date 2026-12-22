@@ -2,6 +2,7 @@ package com.hightouch.analytics.kotlin.push.internal
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 /**
  * Thin wrapper around the push module's [SharedPreferences] file.
@@ -17,9 +18,7 @@ internal class PushPreferences(context: Context) {
     var token: String?
         get() = prefs.getString(KEY_FCM_TOKEN, null)
         set(value) {
-            prefs.edit().apply {
-                if (value == null) remove(KEY_FCM_TOKEN) else putString(KEY_FCM_TOKEN, value)
-            }.apply()
+            prefs.edit { putString(KEY_FCM_TOKEN, value) }
         }
 
     /**
@@ -29,23 +28,17 @@ internal class PushPreferences(context: Context) {
     var lastUploadedAtMillis: Long
         get() = prefs.getLong(KEY_LAST_UPLOADED_AT, 0L)
         set(value) {
-            prefs.edit().putLong(KEY_LAST_UPLOADED_AT, value).apply()
+            prefs.edit { putLong(KEY_LAST_UPLOADED_AT, value) }
         }
 
     var lastReportedNotificationPermission: String?
         get() = prefs.getString(KEY_LAST_REPORTED_NOTIFICATION_PERMISSION, null)
         set(value) {
-            prefs.edit().apply {
-                if (value == null) {
-                    remove(KEY_LAST_REPORTED_NOTIFICATION_PERMISSION)
-                } else {
-                    putString(KEY_LAST_REPORTED_NOTIFICATION_PERMISSION, value)
-                }
-            }.apply()
+            prefs.edit { putString(KEY_LAST_REPORTED_NOTIFICATION_PERMISSION, value) }
         }
 
     fun clear() {
-        prefs.edit().clear().apply()
+        prefs.edit { clear() }
     }
 
     companion object {
