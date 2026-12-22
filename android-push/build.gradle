@@ -36,6 +36,8 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
+            // Match the canonical storage root used on Android, including on macOS with a symlinked temp directory.
+            all { systemProperty 'java.io.tmpdir', new File(System.getProperty('java.io.tmpdir')).canonicalPath }
         }
     }
 }
@@ -45,6 +47,9 @@ dependencies {
     api project(':android')
     api "org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0"
     api 'com.google.firebase:firebase-messaging:23.4.1'
+    // MobileApiClient uses both directly. Match the versions already resolved through :core.
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.squareup.okio:okio:3.6.0'
     implementation 'androidx.annotation:annotation:1.7.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.1'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1'
@@ -61,6 +66,13 @@ dependencies {
     testImplementation 'io.mockk:mockk:1.13.13'
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.1'
     testImplementation 'androidx.work:work-testing:2.7.1'
+    // Expose WorkManager 2.7.1's runtime-only Room dependency to close its test database.
+    testImplementation 'androidx.room:room-runtime:2.2.5'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    testImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+    androidTestImplementation 'androidx.work:work-testing:2.7.1'
+    androidTestImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    androidTestImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
 
@@ -75,6 +87,12 @@ dependencies {
     // Add Robolectric dependencies.
     testImplementation 'org.robolectric:robolectric:4.14.1'
     testImplementation 'androidx.test:core:1.5.0'
+}
+
+// android-junit5 generates AndroidTest resources but doesn't wire their producer
+// into AGP's lint tasks. Both read them when assembling and linting together.
+tasks.matching { it.name in ['generateDebugAndroidTestLintModel', 'lintAnalyzeDebugAndroidTest'] }.configureEach {
+    dependsOn 'writeFiltersDebugAndroidTest'
 }
 
 apply from: rootProject.file('gradle/codecov.gradle')
