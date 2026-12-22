@@ -121,8 +121,10 @@ val authHandler = object : HightouchPushAuthHandler {
 ```
 
 Answer once, from any thread, within 10 seconds. Return `null` if you can't authorize
-that user. The SDK can ask initially, near expiry or after rejection. Supply a new
-token after rejection. Allow for a single refresh and retry, and handle repeated
+that user. The SDK can ask initially, near expiry or after rejection. Concurrent
+requests for the signed-in user share a pending refresh when they use the same
+expiring cached JWT. Supply a new token after rejection. Allow for a single
+refresh and retry, and handle repeated
 notifications. `onAuthenticationFailed` distinguishes `REJECTED` from
 `ACCEPTED_WITH_WARNING` for the specific link, subscription read or update; a warning
 isn't a reason to repeat a completed write.
