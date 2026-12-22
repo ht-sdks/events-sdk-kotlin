@@ -1,5 +1,6 @@
 package com.hightouch.analytics.kotlin.push
 
+import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.push.HightouchPushDataDeletionStatus as Deletion
 import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult as Identify
 import com.hightouch.analytics.kotlin.push.HightouchPushLinkState as Link
@@ -17,6 +18,44 @@ class HightouchPushPublicTypesTest {
     private val raw = "opaque-consent-version"
     private val error = HightouchPushJwtError.EXPIRED
     private val reason = HightouchPushUnavailableReason.CREDENTIAL_STORAGE
+
+    @OptIn(InternalHightouchApi::class)
+    @Test
+    fun builderDefaultsSettersAndConstructor() {
+        val legacy = HightouchPushConfig.Builder("legacy-id").build()
+        assertNull(legacy.mobileRegion)
+        assertNull(legacy.mobileBaseUrl)
+        assertNull(legacy.authHandler)
+
+        val region = HightouchMobileRegion.AWS_US_EAST_2
+        val handler = object : HightouchPushAuthHandler {}
+        val url = "https://hightouch.dev/v1/mobile"
+        val builder = HightouchPushConfig.Builder("app", region)
+            .setAuthHandler(handler)
+            .setMobileBaseUrlOverride(url)
+        val mobile = builder.build()
+        val cleared = builder.setMobileRegion(null).setAuthHandler(null).setMobileBaseUrlOverride(null).build()
+        assertSame(handler, mobile.authHandler)
+        assertEquals(region, mobile.mobileRegion)
+        assertEquals(url, mobile.mobileBaseUrl)
+        assertNull(cleared.authHandler)
+        assertNull(cleared.mobileRegion)
+        assertNull(cleared.mobileBaseUrl)
+        assertEquals(region, builder.setMobileRegion(region).build().mobileRegion)
+    }
+
+    @Test
+    fun qaOverrideIsNotCallableFromJavaSource() {
+        val extension = Class.forName("com.hightouch.analytics.kotlin.push.HightouchPushConfigKt")
+            .getDeclaredMethod(
+                "setMobileBaseUrlOverride",
+                HightouchPushConfig.Builder::class.java,
+                String::class.java,
+            )
+        assertTrue(extension.isSynthetic)
+        assertTrue(HightouchPushConfig.Builder::class.java.methods
+            .filter { it.name.contains("MobileBaseUrl") }.all { it.isSynthetic })
+    }
 
     @Test
     fun handlerDefaultsAreJvmDefaultsAndAnswerNullSynchronously() {

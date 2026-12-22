@@ -1,6 +1,7 @@
 package com.hightouch.analytics.kotlin.push.messages
 
 import com.hightouch.analytics.kotlin.push.HightouchPush
+import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageOwner
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageStore
@@ -59,6 +60,24 @@ class MobileMessagesFacadeTest {
         HightouchMessages.sync(force) { outcome = it }
         assertTrue(awaitMain { outcome != null })
         return checkNotNull(outcome)
+    }
+
+    @Test
+    fun reinitializeWithoutMessages_tearsDownCoordinator() {
+        val analytics = messagesAnalytics(appContext())
+        val foreground = HightouchMessagesConfig.Builder().setSyncOnLaunch(false).setSyncOnForeground(true).build()
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app").setMessages(foreground).build())
+        val store = checkNotNull(HightouchMessages.openStoreForTesting)
+        store.seed(listOf(makeMessage("cached")), alice)
+        assertTrue(HightouchMessages.isForegroundObserverRegistered)
+
+        HightouchPush.initialize(analytics, HightouchPushConfig.Builder("app").build())
+        assertFalse(HightouchMessages.isInitialized)
+        assertFalse(HightouchMessages.isForegroundObserverRegistered)
+        assertEquals(0, HightouchMessages.messageCount())
+        assertEquals(HightouchSyncOutcome.Unchanged, sync())
+        assertEquals(0, transport.requestCount)
+        assertEquals(1, store.totalCount())
     }
 
     @Test
