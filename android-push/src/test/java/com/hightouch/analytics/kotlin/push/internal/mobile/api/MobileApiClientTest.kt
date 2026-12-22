@@ -231,6 +231,19 @@ internal class MobileApiClientTest {
 
     @ParameterizedTest
     @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
+    fun `consent writes never reuse idle connections but reads still do`(operation: Operation) = runBlocking {
+        val read = if (operation == Operation.GUEST_UPDATE) Operation.GUEST_READ else Operation.PROFILE_READ
+        // A sequence number of zero means the first request on that HTTP/1.1 connection.
+        val sequences = listOf(read, operation, operation, read).map { op ->
+            server.enqueue(MockResponse().setResponseCode(429))
+            assertEquals(429, api.send(request(op)).status)
+            take().sequenceNumber
+        }
+        assertEquals(listOf(0, 0, 0, 1), sequences)
+    }
+
+    @ParameterizedTest
+    @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
     fun `503 with immediate retry never resends a consent write`(operation: Operation) = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After: 0").setBody("""{"code":"policy_unavailable"}"""))
         server.enqueue(MockResponse().setResponseCode(409))

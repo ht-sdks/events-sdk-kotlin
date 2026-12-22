@@ -27,6 +27,12 @@ internal class MobileApiClient(
 ) : MobileTransport {
     private val client: OkHttpClient get() = testClient ?: sharedClient()
 
+    // A consent write can't be replayed if a pooled socket closed while the user was
+    // choosing a preference. Keep the shared dispatcher and TLS settings, but no idle sockets.
+    private val consentWrites by lazy {
+        client.newBuilder().connectionPool(ConnectionPool(0, 1, SECONDS)).build()
+    }
+
     override suspend fun send(request: MobileRequest): MobileResponse {
         val wire = try {
             request.toWireRequest()
@@ -50,7 +56,8 @@ internal class MobileApiClient(
         failure: (IOException) -> T,
         read: (Response) -> T,
     ): T = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
+        val transport = if (request.body?.isOneShot() == true) consentWrites else client
+        val call = transport.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         if (!continuation.isActive) return@suspendCancellableCoroutine
         call.enqueue(object : Callback {
