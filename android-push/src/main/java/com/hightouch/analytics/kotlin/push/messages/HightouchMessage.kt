@@ -39,6 +39,7 @@ import kotlinx.serialization.json.contentOrNull
  * ad-hoc messages.
  */
 @Serializable(with = HightouchMessageSerializer::class)
+@OptIn(ExperimentalVersionOverloading::class)
 data class HightouchMessage(
     val messageId: String,
     val messageType: String? = null,
@@ -53,6 +54,8 @@ data class HightouchMessage(
     val customValues: JsonElement? = null,
     val content: JsonElement? = null,
     val raw: JsonObject = JsonObject(emptyMap()),
+    // Retain the constructor and copy descriptors used by published 0.2.0 clients.
+    @IntroducedAt("0.3.0")
     val attributionId: String? = null,
 ) {
     internal val priorityRank: Int

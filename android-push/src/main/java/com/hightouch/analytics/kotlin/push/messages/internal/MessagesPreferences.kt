@@ -2,6 +2,7 @@ package com.hightouch.analytics.kotlin.push.messages.internal
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 /**
  * Thin wrapper around the messages feature's [SharedPreferences] file. Mirrors the UserDefaults
@@ -17,17 +18,13 @@ internal class MessagesPreferences(context: Context) {
     var dismissedJson: String?
         get() = prefs.getString(KEY_DISMISSED, null)
         set(value) {
-            prefs.edit().apply {
-                if (value == null) remove(KEY_DISMISSED) else putString(KEY_DISMISSED, value)
-            }.apply()
+            prefs.edit { putString(KEY_DISMISSED, value) }
         }
 
     var consumedJson: String?
         get() = prefs.getString(KEY_CONSUMED, null)
         set(value) {
-            prefs.edit().apply {
-                if (value == null) remove(KEY_CONSUMED) else putString(KEY_CONSUMED, value)
-            }.apply()
+            prefs.edit { putString(KEY_CONSUMED, value) }
         }
 
     /** Epoch millis of the last sync that stamped the cooldown, or `0` if none has. */
@@ -37,14 +34,14 @@ internal class MessagesPreferences(context: Context) {
     val lastSyncedOwner: String? get() = prefs.getString(KEY_LAST_SYNCED_OWNER, null)
 
     fun stampSync(owner: MessageOwner, atMillis: Long) {
-        prefs.edit()
-            .putLong(KEY_LAST_SYNCED_AT, atMillis)
-            .putString(KEY_LAST_SYNCED_OWNER, owner.storageKey)
-            .apply()
+        prefs.edit {
+            putLong(KEY_LAST_SYNCED_AT, atMillis)
+            putString(KEY_LAST_SYNCED_OWNER, owner.storageKey)
+        }
     }
 
     fun clear() {
-        prefs.edit().clear().apply()
+        prefs.edit { clear() }
     }
 
     companion object {

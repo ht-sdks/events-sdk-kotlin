@@ -8,13 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.google.firebase.messaging.RemoteMessage
 import com.hightouch.analytics.kotlin.push.HTActionButton
 import com.hightouch.analytics.kotlin.push.HTPushPayload
@@ -171,7 +171,6 @@ internal object HightouchNotificationPresenter {
     // POST_NOTIFICATIONS is guarded at runtime via NotificationManagerCompat.areNotificationsEnabled()
     // below. Lint can't see across that check into the nm.notify() call site.
     @SuppressLint("MissingPermission")
-    @VisibleForTesting
     internal fun postNotification(
         context: Context,
         data: Map<String, String>,
@@ -382,12 +381,14 @@ internal object HightouchNotificationPresenter {
             ?.substringAfterLast('/')
             ?.substringBeforeLast('.')
             ?: return
+        // The payload names a host app resource; the SDK cannot reference its R.raw at compile time.
+        @SuppressLint("DiscouragedApi")
         val resId = context.resources.getIdentifier(name, RAW_RESOURCE_TYPE, context.packageName)
         if (resId == 0) {
             Log.w(TAG, "Notification sound '$name' not found in res/raw; using the default sound.")
             return
         }
-        builder.setSound(Uri.parse("android.resource://${context.packageName}/$resId"))
+        builder.setSound("android.resource://${context.packageName}/$resId".toUri())
     }
 
     private fun trampolinePendingIntent(
@@ -400,7 +401,7 @@ internal object HightouchNotificationPresenter {
             attachPayloadExtras(this, payload, source, action)
             // Each PendingIntent needs a unique data Uri so PendingIntent.getActivity does not
             // collapse two intents that should be distinct (body tap vs button vs different msg).
-            data = Uri.parse("hightouch://push/${payload.messageId}/${source.uniqKey()}")
+            data = "hightouch://push/${payload.messageId}/${source.uniqKey()}".toUri()
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
         return PendingIntent.getActivity(
@@ -425,7 +426,7 @@ internal object HightouchNotificationPresenter {
                 action = button.action,
             )
             putExtra(IntentExtras.FROM_ACTION_RECEIVER, true)
-            data = Uri.parse("hightouch://push/${payload.messageId}/btn-${button.identifier}")
+            data = "hightouch://push/${payload.messageId}/btn-${button.identifier}".toUri()
         }
         return PendingIntent.getBroadcast(
             context,

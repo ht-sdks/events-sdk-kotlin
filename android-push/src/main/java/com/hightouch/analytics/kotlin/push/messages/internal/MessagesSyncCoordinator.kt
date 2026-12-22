@@ -11,22 +11,23 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal typealias SyncCompletion = (Result<HightouchMessagesChange>) -> Unit
 
 /**
- * Fetches messages and reconciles them into the store. Cooldown and coalescing are per owner: a
- * sync for a different owner than the one in flight is queued behind it, not joined to it. So is
- * a forced sync for the same owner, since the in-flight response may predate whatever forced it.
- * Mirrors iOS `MessagesSyncCoordinator`.
+ * Fetches messages and reconciles them into the store. Cooldown is per owner. A change of
+ * owner (or, in Mobile mode, token or fence) queues a follow-up. Forced syncs also queue a
+ * follow-up, since the in-flight response may predate whatever forced them.
  *
  * [sync] never blocks: the fetch and the store writes run on [dispatcher].
  *
  * @param ownerProvider resolves who the sync is for. Called once per [sync] and again when a
  *   queued follow-up starts.
  * @param deviceTokenProvider the registered FCM token, or null.
+ * @param mobileScope when present, the only source of identity, token and fence.
  * @param suppressedIds ids to keep out of the cache; read inside the store's write lock. Gets
  *   the response's ids when the response is complete and the sync stamps the cooldown, so it
  *   can prune consumptions the server has processed; null otherwise.
@@ -46,8 +47,14 @@ internal class MessagesSyncCoordinator(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val callbackPoster: (() -> Unit) -> Unit = MessagesMainThread::post,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val mobileScope: (() -> MobileInboxScope)? = null,
+    private val isBound: () -> Boolean = { true },
 ) {
-    private class FollowUp(
+    private data class Flight(val owner: MessageOwner, val token: String, val fence: String?) {
+        override fun toString() = "Flight(redacted)"
+    }
+
+    private data class FollowUp(
         val force: Boolean,
         val updatesCooldown: Boolean,
         val completions: List<SyncCompletion>,
@@ -55,10 +62,12 @@ internal class MessagesSyncCoordinator(
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
-    private var inFlightOwner: MessageOwner? = null
+    @Volatile private var closed = false
+    private var inFlight: Flight? = null
     private var inFlightCompletions: List<SyncCompletion> = emptyList()
+    private var forceWhenReady = false
 
-    /** Re-resolves the owner when it starts. */
+    /** Remains reserved across completion delivery and re-resolving the owner. */
     private var queuedFollowUp: FollowUp? = null
 
     /**
@@ -67,71 +76,103 @@ internal class MessagesSyncCoordinator(
      * incomplete (see `HightouchMessages.identityDidChange`).
      */
     fun sync(force: Boolean, updatesCooldown: Boolean = true, completion: SyncCompletion? = null) {
-        begin(force, updatesCooldown, listOfNotNull(completion))
+        begin(FollowUp(force, updatesCooldown, listOfNotNull(completion)))
+    }
+
+    /** Detach synchronously. Even a transport stuck in a blocking call cannot hold up callers. */
+    fun close() {
+        val pending = synchronized(lock) {
+            if (closed) return
+            closed = true
+            val all = inFlightCompletions + queuedFollowUp?.completions.orEmpty()
+            inFlightCompletions = emptyList()
+            queuedFollowUp = null
+            inFlight = null
+            all
+        }
+        scope.cancel()
+        deliverResult(unchanged(), pending)
     }
 
     @OptIn(InternalHightouchApi::class)
-    private fun begin(force: Boolean, updatesCooldown: Boolean, completions: List<SyncCompletion>) {
-        // The fetch sends the user id and device token outside the event pipeline, so the gate in
-        // Analytics.process() doesn't cover it.
-        if (!analytics.dataCollectionEnabled) {
-            deliverResult(Result.success(HightouchMessagesChange()), completions)
-            return
+    private fun currentFlight(): Flight? {
+        if (closed || !isBound() || !analytics.dataCollectionEnabled) return null
+        if (mobileScope != null) {
+            if (!analytics.enabled) return null
+            val view = mobileScope()
+            return Flight(view.owner ?: return null, view.token ?: return null, view.fence ?: return null)
         }
-
-        // Resolved outside the lock: both providers can take other locks (HightouchPush's).
         val owner = ownerProvider(analytics)
         val deviceToken = deviceTokenProvider()
+        if (owner?.kind != MessageOwner.Kind.USER_ID || deviceToken.isNullOrEmpty()) return null
+        return Flight(owner, deviceToken, null)
+    }
 
-        synchronized(lock) {
-            // The gateway always answers an anonymous id with an empty inbox.
-            if (owner == null || owner.kind != MessageOwner.Kind.USER_ID) {
-                deliverResult(Result.success(HightouchMessagesChange()), completions)
-                return
-            }
+    private fun isCurrent(flight: Flight): Boolean =
+        if (mobileScope == null) !closed && isBound() else currentFlight() == flight
 
-            val flying = inFlightOwner
-            if (flying != null) {
-                if (flying == owner && !force) {
-                    inFlightCompletions = inFlightCompletions + completions
-                } else {
-                    val pending = queuedFollowUp
-                    queuedFollowUp = FollowUp(
-                        force = force || (pending?.force ?: false),
-                        updatesCooldown = updatesCooldown && (pending?.updatesCooldown ?: true),
-                        completions = (pending?.completions ?: emptyList()) + completions,
-                    )
+    /** A null request drains the reserved follow-up. Only finish() does this. */
+    private fun begin(incoming: FollowUp?) {
+        while (true) {
+            val request = incoming ?: synchronized(lock) { queuedFollowUp } ?: return
+            // Providers can acquire HightouchPush's lock; never call them under ours.
+            val flight = currentFlight()
+            val (force, updatesCooldown, completions) = request
+            val stamp = synchronized(lock) {
+                if (incoming == null) {
+                    // A caller merged while providers ran. Resolve again for the latest owner.
+                    if (queuedFollowUp !== request) continue
+                    queuedFollowUp = null
                 }
-                return
-            }
+                if (closed || flight == null) {
+                    if (mobileScope != null && force) forceWhenReady = true
+                    return@synchronized null
+                }
 
-            val lastSyncedAt =
-                if (preferences.lastSyncedOwner == owner.storageKey) preferences.lastSyncedAtMillis else 0L
-            if (!shouldSync(lastSyncedAt, nowMillis(), config.foregroundSyncCooldownMillis, force)) {
-                deliverResult(Result.success(HightouchMessagesChange()), completions)
-                return
-            }
+                val flying = inFlight
+                // A different Mobile identity cannot use the previous flight's result or cooldown.
+                val forced = force || forceWhenReady || (mobileScope != null && flying != null && flying != flight)
+                forceWhenReady = false
+                val pending = queuedFollowUp
+                if (flying != null || pending != null) {
+                    if (flying?.owner == flight.owner && !forced) {
+                        inFlightCompletions = inFlightCompletions + completions
+                    } else {
+                        queuedFollowUp = FollowUp(
+                            force = forced || pending?.force == true,
+                            updatesCooldown = updatesCooldown || pending?.updatesCooldown == true,
+                            completions = pending?.completions.orEmpty() + completions,
+                        )
+                    }
+                    return
+                }
 
-            // The gateway requires a registered device token.
-            if (deviceToken.isNullOrEmpty()) {
-                deliverResult(Result.success(HightouchMessagesChange()), completions)
-                return
+                val owner = flight.owner
+                val lastSyncedAt =
+                    if (preferences.lastSyncedOwner == owner.storageKey) preferences.lastSyncedAtMillis else 0L
+                if (!shouldSync(lastSyncedAt, nowMillis(), config.foregroundSyncCooldownMillis, forced)) {
+                    return@synchronized null
+                }
+                inFlight = flight
+                inFlightCompletions = completions
+                updatesCooldown || (mobileScope != null && forced)
             }
-
-            inFlightOwner = owner
-            inFlightCompletions = completions
-            scope.launch { performFetch(owner, deviceToken, updatesCooldown) }
+            if (flight == null || stamp == null) deliverResult(unchanged(), completions)
+            else scope.launch { performFetch(flight, stamp) }
+            return
         }
     }
 
-    private suspend fun performFetch(owner: MessageOwner, deviceToken: String, updatesCooldown: Boolean) {
+    private suspend fun performFetch(flight: Flight, updatesCooldown: Boolean) {
         var retriesRemaining = 1
-        while (true) {
+        while (isCurrent(flight)) {
             val response = try {
-                client.fetchMessages(owner, deviceToken)
+                client.fetchMessages(flight.owner, flight.token)
             } catch (e: CancellationException) {
+                finish(unchanged())
                 throw e
             } catch (e: Exception) {
+                if (!isCurrent(flight)) break
                 if (retriesRemaining > 0 && isRetryable(e)) {
                     retriesRemaining--
                     delay(Random.nextLong(RETRY_DELAY_MIN_MILLIS, RETRY_DELAY_MAX_MILLIS + 1))
@@ -141,9 +182,10 @@ internal class MessagesSyncCoordinator(
                 finish(Result.failure(e))
                 return
             }
-            finish(handleFetchSuccess(response, owner, updatesCooldown))
+            finish(handleFetchSuccess(response, flight, updatesCooldown))
             return
         }
+        finish(unchanged())
     }
 
     /**
@@ -152,9 +194,11 @@ internal class MessagesSyncCoordinator(
      */
     private fun handleFetchSuccess(
         response: MessagesFetchResponse,
-        owner: MessageOwner,
+        flight: Flight,
         updatesCooldown: Boolean,
     ): Result<HightouchMessagesChange> {
+        if (!isCurrent(flight)) return unchanged()
+        val owner = flight.owner
         if (response.malformedCount > 0) {
             val error = MalformedMessagesError(response.malformedCount)
             analytics.reportInternalError(error)
@@ -175,37 +219,48 @@ internal class MessagesSyncCoordinator(
                 response.messages,
                 owner,
                 config.maxStoredMessages,
+                isStillCurrent = { isCurrent(flight) },
                 suppressing = { suppressedIds(owner, returnedIds) },
             )
         } catch (e: Exception) {
+            if (!isCurrent(flight)) return unchanged()
             analytics.reportInternalError(e)
             return Result.failure(e)
         }
 
+        if (!outcome.applied || !isCurrent(flight)) return unchanged()
         if (updatesCooldown) preferences.stampSync(owner, nowMillis())
 
         val change = HightouchMessagesChange(outcome.insertedIds, outcome.updatedIds, outcome.removedIds)
-        if (!change.isEmpty) onChange(change)
         return Result.success(change)
     }
 
+    private fun unchanged() = Result.success(HightouchMessagesChange())
+
     private fun finish(result: Result<HightouchMessagesChange>) {
-        val (completions, followUp) = synchronized(lock) {
-            val done = inFlightCompletions
+        val (flight, completions, hasFollowUp) = synchronized(lock) {
+            val done = Triple(inFlight, inFlightCompletions, queuedFollowUp != null)
             inFlightCompletions = emptyList()
-            inFlightOwner = null
-            val next = queuedFollowUp
-            queuedFollowUp = null
-            done to next
+            inFlight = null
+            done
         }
-        deliverResult(result, completions)
-        followUp?.let { begin(it.force, it.updatesCooldown, it.completions) }
+        try {
+            deliverResult(result, completions, flight)
+        } finally {
+            if (hasFollowUp) begin(incoming = null)
+        }
     }
 
-    private fun deliverResult(result: Result<HightouchMessagesChange>, completions: List<SyncCompletion>) {
-        if (completions.isEmpty()) return
+    private fun deliverResult(
+        result: Result<HightouchMessagesChange>,
+        completions: List<SyncCompletion>,
+        flight: Flight? = null,
+    ) {
+        if (flight == null && completions.isEmpty()) return
         callbackPoster {
-            for (completion in completions) completion(result)
+            val current = if (flight != null && !isCurrent(flight)) unchanged() else result
+            current.onSuccess { if (!it.isEmpty) onChange(it) }
+            for (completion in completions) completion(current)
         }
     }
 

@@ -20,6 +20,7 @@ import com.hightouch.analytics.kotlin.push.messages.internal.MessagesMainThread
 import com.hightouch.analytics.kotlin.push.messages.internal.MessagesPreferences
 import com.hightouch.analytics.kotlin.push.messages.internal.MessagesSyncCoordinator
 import com.hightouch.analytics.kotlin.push.messages.internal.MessagesTransport
+import com.hightouch.analytics.kotlin.push.messages.internal.MobileInboxScope
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
@@ -52,9 +53,14 @@ object HightouchMessages {
     // the host's main thread is querying.
     private val stateLock = Any()
 
-    private var analytics: Analytics? = null
-    private var config: HightouchMessagesConfig? = null
-    private var preferences: MessagesPreferences? = null
+    private class Binding(
+        val analytics: Analytics,
+        val config: HightouchMessagesConfig,
+        val preferences: MessagesPreferences,
+        val mobileScope: (() -> MobileInboxScope)?,
+    )
+
+    @Volatile private var binding: Binding? = null
     private var store: MessageStore? = null
     private var storeFile: File? = null
     private var coordinator: MessagesSyncCoordinator? = null
@@ -88,24 +94,44 @@ object HightouchMessages {
     /** Whether messages are enabled. `true` even if the store failed to open; queries then return empty. */
     @JvmStatic
     val isInitialized: Boolean
-        get() = synchronized(stateLock) { analytics != null }
+        get() = binding != null
 
     /** Called by `HightouchPush.initialize(...)` when `HightouchPushConfig.messages` is set. */
-    internal fun initialize(analytics: Analytics, context: Context, config: HightouchMessagesConfig) {
+    @JvmSynthetic
+    internal fun initialize(
+        analytics: Analytics,
+        context: Context,
+        config: HightouchMessagesConfig,
+        mobileScope: (() -> MobileInboxScope)? = null,
+    ) {
         val appContext = context.applicationContext ?: context
-        synchronized(stateLock) {
-            this.analytics = analytics
-            this.config = config
-            this.preferences = MessagesPreferences(appContext)
-        }
-
-        configureForegroundSync(config)
+        val next = Binding(analytics, config, MessagesPreferences(appContext), mobileScope)
         val location = testStoreLocation ?: MessageStoreLocation.AppContainer
-        setupExecutor.execute {
-            val opened = openStoreIfNeeded(analytics, appContext, location)
-            configureSyncCoordinator(analytics, config, opened)
+        val previous = synchronized(stateLock) {
+            binding = next
+            val old = coordinator
+            coordinator = null
+            configureForegroundSync(config)
+            setupExecutor.execute {
+                if (binding !== next) return@execute
+                val opened = openStoreIfNeeded(analytics, appContext, location)
+                configureSyncCoordinator(next, opened)
+            }
+            if (config.syncOnLaunch) syncOnInitialize()
+            old
         }
-        if (config.syncOnLaunch) syncOnInitialize()
+        previous?.close()
+    }
+
+    /** Disable reads, detach the observer and retire even a coordinator with a blocked fetch. */
+    @JvmSynthetic
+    internal fun tearDown() {
+        val previous = synchronized(stateLock) {
+            binding = null
+            configureForegroundSync(null)
+            coordinator.also { coordinator = null }
+        }
+        previous?.close()
     }
 
     /**
@@ -148,9 +174,11 @@ object HightouchMessages {
     }
 
     /** A null `store` (failed to open) clears the coordinator, so syncs become no-ops. */
-    private fun configureSyncCoordinator(analytics: Analytics, config: HightouchMessagesConfig, store: MessageStore?) {
-        val prefs = synchronized(stateLock) { preferences }
-        val created = if (store == null || prefs == null) {
+    private fun configureSyncCoordinator(current: Binding, store: MessageStore?) {
+        val analytics = current.analytics
+        val config = current.config
+        val prefs = current.preferences
+        val created = if (store == null) {
             null
         } else {
             val transport = testTransport
@@ -165,13 +193,17 @@ object HightouchMessages {
                 store = store,
                 client = client,
                 preferences = prefs,
-                ownerProvider = ::resolveOwner,
+                ownerProvider = ::legacyOwner,
                 deviceTokenProvider = { HightouchPush.fcmToken },
                 suppressedIds = ::suppressedIds,
-                onChange = ::notifyChange,
+                onChange = { change -> notifyOnMain(current, change) },
+                mobileScope = current.mobileScope,
+                isBound = { binding === current },
             )
         }
-        synchronized(stateLock) { coordinator = created }
+        synchronized(stateLock) {
+            if (binding === current) coordinator = created else created?.close()
+        }
     }
 
     /**
@@ -179,7 +211,7 @@ object HightouchMessages {
      * id synchronously, while the analytics pipeline applies it asynchronously, so a sync or read
      * right after `identify` would otherwise resolve the previous owner.
      */
-    private fun resolveOwner(analytics: Analytics): MessageOwner? {
+    private fun legacyOwner(analytics: Analytics): MessageOwner? {
         val pushUserId = HightouchPush.userId
         if (!pushUserId.isNullOrEmpty()) return MessageOwner(MessageOwner.Kind.USER_ID, pushUserId)
         return MessageOwner.current(analytics)
@@ -195,20 +227,25 @@ object HightouchMessages {
         }
     }
 
-    /** Unlike [currentStoreAndOwner], doesn't wait for the store to open. */
-    private fun currentOwner(): MessageOwner? = synchronized(stateLock) { analytics }?.let(::resolveOwner)
+    private fun resolveOwner(current: Binding): MessageOwner? =
+        if (current.mobileScope != null) current.mobileScope.invoke().owner else legacyOwner(current.analytics)
+
+    /** An owner ID alone can be reused in a different workspace before an async read returns. */
+    private data class OwnedStore(val store: MessageStore, val owner: MessageOwner, val source: Binding) {
+        fun isCurrent() = binding === source && resolveOwner(source) == owner
+    }
 
     /** Blocks until a pending [initialize] has opened the store. */
-    private fun currentStoreAndOwner(): Pair<MessageStore, MessageOwner>? {
+    private fun currentStoreAndOwner(): OwnedStore? {
         awaitSetup()
-        val (analytics, store) = synchronized(stateLock) { analytics to store }
-        if (analytics == null || store == null) return null
-        val owner = resolveOwner(analytics) ?: return null
-        return store to owner
+        val (current, store) = synchronized(stateLock) { binding to store }
+        if (current == null || store == null) return null
+        val owner = resolveOwner(current) ?: return null
+        return OwnedStore(store, owner, current)
     }
 
     private fun reportError(error: Exception) {
-        synchronized(stateLock) { analytics }?.reportInternalError(error)
+        binding?.analytics?.reportInternalError(error)
     }
 
     // region Queries
@@ -276,10 +313,11 @@ object HightouchMessages {
     @JvmStatic
     fun loadMessages(query: HightouchMessageQuery, callback: (List<HightouchMessage>) -> Unit) {
         ioScope.launch {
-            val (store, owner) = currentStoreAndOwner() ?: return@launch MessagesMainThread.post { callback(emptyList()) }
+            val read = currentStoreAndOwner() ?: return@launch MessagesMainThread.post { callback(emptyList()) }
+            val (store, owner) = read
             val result = messages(store, query, owner)
             MessagesMainThread.post {
-                if (currentOwner() != owner) {
+                if (!read.isCurrent()) {
                     loadMessages(query, callback)
                     return@post
                 }
@@ -295,9 +333,9 @@ object HightouchMessages {
     suspend fun loadMessages(query: HightouchMessageQuery): List<HightouchMessage> {
         while (true) {
             val read = withContext(Dispatchers.IO) {
-                currentStoreAndOwner()?.let { (store, owner) -> messages(store, query, owner) to owner }
+                currentStoreAndOwner()?.let { messages(it.store, query, it.owner) to it }
             } ?: return emptyList()
-            if (currentOwner() == read.second) return read.first
+            if (read.second.isCurrent()) return read.first
         }
     }
 
@@ -373,7 +411,7 @@ object HightouchMessages {
     // region Dismissal
 
     private fun dismissalLog(): MessageDismissalLog? =
-        synchronized(stateLock) { preferences }?.let { MessageDismissalLog(it) }
+        binding?.preferences?.let { MessageDismissalLog(it) }
 
     // Records before deleting: the delete is asynchronous, and the record is what stops a racing
     // sync from re-inserting the row.
@@ -405,7 +443,7 @@ object HightouchMessages {
     // region Consumption
 
     private fun consumptionLog(): MessageConsumptionLog? =
-        synchronized(stateLock) { preferences }?.let { MessageConsumptionLog(it) }
+        binding?.preferences?.let { MessageConsumptionLog(it) }
 
     internal fun consumedIds(owner: MessageOwner): Set<String> =
         consumptionLog()?.pendingIds(owner) ?: emptySet()
@@ -446,6 +484,15 @@ object HightouchMessages {
             action = buildJsonObject { put("identifier", identifier ?: "default") },
             attributionId = attributionId,
         )
+    }
+
+    // Kotlin callers compiled against 0.2.0 used this bridge when omitting identifier.
+    // Adding attributionId changed the generated $default descriptor despite @JvmOverloads.
+    @JvmStatic
+    @JvmSynthetic
+    @JvmName("trackClick\$default")
+    internal fun legacyTrackClick(messageId: String, identifier: String?, mask: Int, marker: Any?) {
+        trackClick(messageId, if (mask and 2 != 0) null else identifier, null)
     }
 
     /**
@@ -543,6 +590,7 @@ object HightouchMessages {
      * response mustn't hold off the next foreground sync.
      */
     internal fun identityDidChange() {
+        if (binding?.mobileScope != null) return
         syncInternal(force = false, updatesCooldown = false, completion = null)
     }
 
@@ -552,16 +600,24 @@ object HightouchMessages {
      * like [identityDidChange]: the gateway links the token asynchronously after registration.
      */
     internal fun deviceTokenDidChange() {
+        if (binding?.mobileScope != null) return
         syncInternal(force = false, updatesCooldown = false, completion = null)
+    }
+
+    /** Called by the engine on a transition to a new, non-null fence, including rotation. */
+    @JvmSynthetic
+    internal fun mobileFenceDidChange() {
+        if (binding?.mobileScope == null) return
+        syncInternal(force = true, updatesCooldown = true, completion = null)
     }
 
     /**
      * Called by `HightouchPush.setDataCollectionEnabled` when collection turns on: syncs attempted
-     * while it was off made no fetch. Unforced and doesn't stamp the cooldown, like
-     * [identityDidChange]: the token is re-registered at the same moment.
+     * while it was off made no fetch. Only legacy skips the stamp, like [identityDidChange]:
+     * Mobile already requires a confirmed token and link.
      */
     internal fun dataCollectionDidEnable() {
-        syncInternal(force = false, updatesCooldown = false, completion = null)
+        syncInternal(force = false, updatesCooldown = binding?.mobileScope != null, completion = null)
     }
 
     /**
@@ -577,9 +633,10 @@ object HightouchMessages {
      * a silent push that launched the app) isn't dropped for want of a coordinator.
      */
     private fun syncInternal(force: Boolean, updatesCooldown: Boolean, completion: ((HightouchSyncOutcome) -> Unit)?) {
+        val source = binding
         setupExecutor.execute {
             try {
-                syncWithCurrentCoordinator(force, updatesCooldown, completion)
+                syncWithCurrentCoordinator(source, force, updatesCooldown, completion)
             } catch (e: Exception) {
                 reportError(e)
                 completeOnMain(completion, HightouchSyncOutcome.Failed(e))
@@ -588,11 +645,12 @@ object HightouchMessages {
     }
 
     private fun syncWithCurrentCoordinator(
+        source: Binding?,
         force: Boolean,
         updatesCooldown: Boolean,
         completion: ((HightouchSyncOutcome) -> Unit)?,
     ) {
-        val current = synchronized(stateLock) { coordinator }
+        val current = synchronized(stateLock) { coordinator.takeIf { binding === source } }
         if (current == null) {
             completeOnMain(completion, HightouchSyncOutcome.Unchanged)
             return
@@ -619,8 +677,9 @@ object HightouchMessages {
      * actually removes it. [ProcessLifecycleOwner] requires the main thread, so both steps are
      * posted there.
      */
-    private fun configureForegroundSync(config: HightouchMessagesConfig) {
-        val previous = synchronized(stateLock) { foregroundObserver.also { foregroundObserver = null } }
+    private fun configureForegroundSync(config: HightouchMessagesConfig?) {
+        val previous = foregroundObserver
+        foregroundObserver = null
         previous?.let { observer ->
             MessagesMainThread.post {
                 try {
@@ -630,15 +689,16 @@ object HightouchMessages {
                 }
             }
         }
-        if (!config.syncOnForeground) return
+        if (config?.syncOnForeground != true) return
 
         val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                syncIfStale()
+                if (synchronized(stateLock) { foregroundObserver === this }) syncIfStale()
             }
         }
-        synchronized(stateLock) { foregroundObserver = observer }
+        foregroundObserver = observer
         MessagesMainThread.post {
+            if (synchronized(stateLock) { foregroundObserver !== observer }) return@post
             try {
                 ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
             } catch (_: Throwable) {
@@ -682,16 +742,20 @@ object HightouchMessages {
 
     /** Calls the configured and registered listeners on the main thread. */
     internal fun notifyChange(change: HightouchMessagesChange) {
+        val source = binding
+        MessagesMainThread.post {
+            if (binding === source) notifyOnMain(source, change)
+        }
+    }
+
+    private fun notifyOnMain(source: Binding?, change: HightouchMessagesChange) {
         changeListeners.removeAll { it.get() == null }
         val targets = ArrayList<HightouchMessagesListener>()
-        synchronized(stateLock) { config }?.listener?.let { targets.add(it) }
+        source?.config?.listener?.let { targets.add(it) }
         for (ref in changeListeners) {
             ref.get()?.let { if (!targets.contains(it)) targets.add(it) }
         }
-        if (targets.isEmpty()) return
-        MessagesMainThread.post {
-            for (target in targets) target.onMessagesChanged(change)
-        }
+        for (target in targets) target.onMessagesChanged(change)
     }
 
     // endregion
@@ -700,10 +764,12 @@ object HightouchMessages {
     @VisibleForTesting
     internal fun resetForTesting() {
         awaitSetup()
-        val (openStore, prefs, observer) = synchronized(stateLock) {
-            Triple(store, preferences, foregroundObserver)
+        val (openStore, previous, observer) = synchronized(stateLock) {
+            Triple(store, binding, foregroundObserver)
         }
-        prefs?.clear()
+        binding = null
+        coordinator?.close()
+        previous?.preferences?.clear()
         observer?.let {
             try {
                 ProcessLifecycleOwner.get().lifecycle.removeObserver(it)
@@ -712,9 +778,6 @@ object HightouchMessages {
             }
         }
         synchronized(stateLock) {
-            analytics = null
-            config = null
-            preferences = null
             store = null
             storeFile = null
             coordinator = null

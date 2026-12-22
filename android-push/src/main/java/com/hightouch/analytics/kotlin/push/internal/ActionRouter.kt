@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.net.toUri
 import com.hightouch.analytics.kotlin.push.CepEventTracking
 import com.hightouch.analytics.kotlin.push.HightouchAction
 import com.hightouch.analytics.kotlin.push.HightouchActionContext
@@ -124,7 +125,7 @@ internal object ActionRouter {
         val actionContext = HightouchActionContext(source, customData)
 
         return if (type == OPEN_URL) {
-            val url = data?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return false
+            val url = data?.let { runCatching { it.toUri() }.getOrNull() } ?: return false
             if (config.urlHandler?.handleUrl(url, actionContext) == true) {
                 true
             } else {
