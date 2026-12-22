@@ -49,8 +49,25 @@ internal class MobileApiClient(
         request: Request,
         failure: (IOException) -> T,
         read: (Response) -> T,
+    ): T {
+        if (request.body?.isOneShot() != true) return client.perform(request, failure, read)
+        // A consent PUT must not inherit an idle socket. With HTTP/2 a zero-idle
+        // pool can close the connection after Content-Length bytes but before
+        // END_STREAM. Keep this call isolated until we finish reading the reply.
+        val pool = ConnectionPool(1, 60, SECONDS)
+        return try {
+            client.newBuilder().connectionPool(pool).build().perform(request, failure, read)
+        } finally {
+            pool.evictAll()
+        }
+    }
+
+    private suspend fun <T> OkHttpClient.perform(
+        request: Request,
+        failure: (IOException) -> T,
+        read: (Response) -> T,
     ): T = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
+        val call = newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         if (!continuation.isActive) return@suspendCancellableCoroutine
         call.enqueue(object : Callback {

@@ -59,6 +59,58 @@ class JwtCacheTest {
     }
 
     @Test
+    fun concurrentReadsShareOneExpiryRefreshEvenIfFirstCallerCancels() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
+        assertTrue(f.cache.setJwt("U", jwt))
+        val reads = List(8) { async { f.cache.profile(f.state, "U", null).initial() } }
+        runCurrent()
+        assertEquals(listOf(Reason.Expiring), f.reasons)
+        reads.first().cancel()
+        runCurrent()
+        f.callbacks.single().onJwt("new.jwt.value")
+        reads.drop(1).forEach { assertEquals("new.jwt.value", it.await()) }
+        assertEquals("new.jwt.value", f.cache.link(f.state).initial())
+    }
+
+    @Test
+    fun sharedExpiryTimeoutKeepsTheCurrentTokenAndAllowsALaterRefresh() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
+        f.cache.setJwt("U", jwt)
+        val link = async { f.cache.link(f.state).initial() }
+        val read = async { f.cache.profile(f.state, "U", null).initial() }
+        assertEquals(jwt, link.await())
+        assertEquals(jwt, read.await())
+        assertEquals(10_000L, currentTime)
+        f.callbacks.single().onJwt("late.jwt.value")
+        f.answer = { it.onJwt("fresh.jwt.value") }
+        assertEquals("fresh.jwt.value", f.cache.link(f.state).initial())
+        assertEquals(listOf(Reason.Expiring, Reason.Expiring), f.reasons)
+    }
+
+    @Test
+    fun expiryRefreshCannotCrossSessionsOrOverwriteANewerToken() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
+        f.cache.setJwt("U", jwt)
+        val first = async { f.cache.link(f.state).initial() }
+        runCurrent()
+        f.cache.clear()
+        f.state = f.state.copy(sessionId = "next")
+        f.cache.setJwt("U", jwt)
+        val second = async { f.cache.link(f.state).initial() }
+        runCurrent()
+        assertEquals(2, f.callbacks.size)
+        f.callbacks.first().onJwt("old.session.value")
+        assertNull(first.await())
+        f.cache.setJwt("U", "new.jwt.value")
+        f.callbacks.last().onJwt("late.jwt.value")
+        assertEquals("new.jwt.value", second.await())
+        assertEquals("new.jwt.value", f.cache.link(f.state).initial())
+    }
+
+    @Test
     fun passiveRetriesRefreshExpiringTokensWithoutRequestingAnInitialToken() = runTest {
         val f = ConsentFixture(this).apply { session() }
         assertNull(f.cache.link(f.state).initial(automatic = true, ask = false))
