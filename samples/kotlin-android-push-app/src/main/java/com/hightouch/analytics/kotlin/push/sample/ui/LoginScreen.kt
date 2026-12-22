@@ -1,75 +1,83 @@
 package com.hightouch.analytics.kotlin.push.sample.ui
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.Button
-import androidx.compose.material.Divider
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.OutlinedTextField
-import androidx.compose.material.Scaffold
 import androidx.compose.material.Text
-import androidx.compose.material.TopAppBar
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.testTag
+import com.hightouch.analytics.kotlin.push.HightouchPush
+import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult
+import com.hightouch.analytics.kotlin.push.sample.SdkInitializer
+import kotlinx.coroutines.launch
 
 @Composable
-fun LoginScreen(
-    onLogin: (userId: String) -> Unit,
-    onOpenSettings: () -> Unit,
-) {
+fun LoginScreen(mobile: Boolean, onResult: (String) -> Unit, onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val endpoint = SdkInitializer.jwtEndpoint
     var userId by remember { mutableStateOf("") }
+    var jwt by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Log in") },
-                actions = {
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+    SampleScreen("login", if (HightouchPush.userId == null) "Log in" else "Switch user", onBack) {
+        Input("login.userId", "User ID (exact)", userId, enabled = !busy) {
+            userId = it
+            jwt = ""
+            message = ""
+        }
+        if (mobile) {
+            Input("login.jwt", "JWT (optional)", jwt, enabled = !busy, secret = true) { jwt = it }
+            if (endpoint != null) {
+                Action("login.fetchJwt", "Fetch JWT", enabled = !busy && userId.isNotEmpty()) {
+                    busy = true
+                    jwt = ""
+                    scope.launch {
+                        val answer = endpoint.fetch(userId)
+                        if (answer != null) {
+                            userId = answer.pkid
+                            jwt = answer.jwt
+                            message = "JWT loaded"
+                        } else {
+                            message = "JWT request failed"
+                        }
+                        busy = false
                     }
-                },
-            )
-        },
-    ) { inner ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(inner)
-                .verticalScroll(rememberScrollState())
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text("Enter a userId to identify the current user. The SDK will fire a fresh \"Push Token Registered\" event after identify so the token can be associated with the user.")
-            OutlinedTextField(
-                value = userId,
-                onValueChange = { userId = it },
-                label = { Text("User id") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-            Button(
-                onClick = { onLogin(userId.trim()) },
-                enabled = userId.isNotBlank(),
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Log in") }
-
-            Divider()
-            StatusPanel()
+                }
+                Text(
+                    "With an empty JWT field the SDK can still request one. Clear the endpoint " +
+                        "in Settings to test without the handler.",
+                    Modifier.testTag("login.handlerHelp"),
+                )
+            }
+            Action("login.clearJwt", "Clear JWT", enabled = !busy && jwt.isNotEmpty()) {
+                jwt = ""
+                message = ""
+            }
+        }
+        Text(if (busy) "Working…" else message, Modifier.testTag("login.message"))
+        Action("login.identify", "Identify", enabled = !busy && userId.isNotEmpty()) {
+            // Direct account switch: do not logout or normalize the subject before identifying.
+            if (mobile) {
+                busy = true
+                scope.launch {
+                    val credential = jwt.ifEmpty { null }
+                    jwt = ""
+                    val result = HightouchPush.identify(userId, jwt = credential)
+                    val detail = when (result) {
+                        HightouchPushIdentifyResult.ReusedLink -> "ReusedLink (no new JWT verification)"
+                        is HightouchPushIdentifyResult.Deferred -> "Deferred(${result.reason})"
+                        else -> result.toString()
+                    }
+                    onResult("Identify: $detail")
+                }
+            } else {
+                HightouchPush.identify(userId)
+                onResult("Legacy identify submitted")
+            }
         }
     }
 }
