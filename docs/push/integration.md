@@ -2,8 +2,9 @@
 
 Firebase setup, notification display and callback forwarding apply to both registration
 paths. The lifecycle examples here use **legacy registration** (no `mobileRegion`).
-For backends that require `/v1/mobile`, see the [unreleased Mobile API](mobile.md)
-and [migration notes](migration.md). The Mobile APIs aren't in 0.2.0.
+For push apps created with `registration_method = mobile_api`, see the
+[unreleased Mobile API](mobile.md) and [migration notes](migration.md). The Mobile
+APIs aren't in 0.2.0. Adding a region to an existing legacy app won't convert it.
 
 ## 1. Add the dependency
 

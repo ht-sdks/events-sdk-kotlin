@@ -10,11 +10,12 @@ channels), tap handling with deep-link/custom-action callbacks, and engagement t
 
 ## Choose a registration path
 
-The quick start below shows the legacy 0.2.0 API. Backends that require `/v1/mobile`
-ignore legacy registration and disable events, so these calls alone won't enable delivery
-there. The [Mobile API preview](mobile.md) adds `mobileRegion`, verified links and topic
-consent. It's **unreleased**, and cutover is one-way per installation. See the
-[migration checklist and mixed-row release gate](migration.md) before testing.
+Match the push app's registration method, which is fixed at creation:
+
+- `legacy`: use the 0.2.0 quick start below, without `mobileRegion`.
+- `mobile_api`: use the **unreleased** [Mobile API preview](mobile.md) for HTTPS
+  registration, JWT verification and topic consent. Legacy token events are ignored.
+  [Moving from legacy](migration.md) requires a new push app and an explicit sign-in.
 
 ## Quick start
 
@@ -55,7 +56,7 @@ renders incoming Hightouch pushes.
 |---|---|
 | [Integration](integration.md) | Gradle, Firebase, manifest, `initialize`, token lifecycle, permission, host-app FMS interop |
 | [Mobile API preview](mobile.md) | Region, JWTs, Kotlin and Java calls, consent, logout, deletion and inbox sync |
-| [Migration and review notes](migration.md) | Compatibility, upgrade evidence, warehouse changes and release criteria |
+| [Migration and review notes](migration.md) | App selection, identity on upgrade, compatibility and warehouse changes |
 | [Notification channels](notification-channels.md) | The default channel, defining your own, per-message channel selection, importance |
 | [Notification behavior](notification-behavior.md) | Title/body, image, action buttons, sound, delivery priority, replace/tag, grouping |
 | [Handlers & deep links](handlers-and-deep-links.md) | `urlHandler`, `customActionHandler`, allowed schemes, open-app behavior, `customData` |

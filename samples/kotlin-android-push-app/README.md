@@ -1,14 +1,16 @@
 # Android push sample: local Mobile QA
 
 Use a debug build on an emulator with Google APIs or a USB device. The sample uses
-real FCM tokens. Use a mock **Android** push app, test profiles and test keys only.
+real FCM tokens. Use a mock **Android** push app created with
+`registration_method = mobile_api`, test profiles and test keys only. Start with
+fresh app data against the current gateway. A legacy app returns `403 mobile_not_enabled`.
 The sample's Mobile URL override, diagnostics and health check are internal QA APIs.
 
 ## Connect the device
 
 1. On the development machine, run `bin/cep-mobile-local` in the backend checkout.
    Start Tilt with `-l cep -l events` and
-   `LD_FLAG_OVERRIDES='{"cepMobileJwtSettings":true,"cepPushMockSkipDynamo":false}'`.
+   `LD_FLAG_OVERRIDES='{"cepPushMockSkipDynamo":false}'`.
    Install the local gateway CA as a **user CA** on the device. On API 24+ only
    debuggable builds add user CAs to the trust anchors; API 23 trusts them by default.
    No certificates or signing keys belong in this app.
@@ -48,7 +50,12 @@ The sample's Mobile URL override, diagnostics and health check are internal QA A
 
 ## Exercise the API
 
-- Wait for FCM registration. **Refresh same** resubmits the current token; **Register
+- A new Mobile app starts as a guest, even with a previous Analytics sign-in.
+  This QA app uses **Log in** to simulate the host's explicit `identify` call.
+  In a real app, identify on launch when the host has a signed-in session.
+  If you identify before FCM registration, expect registration directly in
+  `link_pending`, then a link without another link-intent request.
+- **Refresh same** resubmits the current token; **Register
   custom token** calls `register` with a replacement. The mock provider rejects
   FCM tokens containing `unregistered`. A later real FCM refresh can replace the test token.
 - **Log in** with an exact profile ID, including any surrounding spaces. **Fetch JWT**
@@ -56,16 +63,22 @@ The sample's Mobile URL override, diagnostics and health check are internal QA A
   `{pkid, jwt}`. Alternatively enter a test JWT or leave it blank. While configured,
   the handler may fetch a JWT even for an empty field. Repeat under each server
   verification setting. Inspect **Last result** and **Link state** separately.
+  Repeat with the same linked ID and a different JWT: `ReusedLink` doesn't verify
+  the replacement. The link state describes verification at link time.
 - **Switch user** calls identify directly. Try **Set JWT**, **Log out** (also as
-  a guest), and **Wipe data**. Watch deletion status and diagnostics for completion.
+  a guest), and **Wipe data**. Watch link state and deletion status for completion;
+  a cleared requested user doesn't mean the server has unlinked yet.
 - In **Subscription consent**, choose guest or profile, enter a lowercase topic UUID,
   then read (or prepare a profile update). Subscribe or unsubscribe with that displayed
   version. **Replay previous version** tests local single-use enforcement. To test
   server `409 stale_consent`, change the same choice from a second client between
   read and write. Re-read after a stale result; the sample never silently retries.
-- For backend QA, check DELETE framing at the gateway, drop a response after each
-  kind of write and check recovery, and verify a send to a device with both a legacy
-  and a Mobile row. These checks require backend instrumentation beyond the app.
+  After logout from a link or cancellation, read an opt-out topic as guest:
+  expect `SUBSCRIBED (DEFAULT)` even if the profile opted out. Unsubscribe as
+  guest, log out again, and confirm `UNSUBSCRIBED (EXPLICIT)` is preserved.
+- For deterministic token timing, lost responses, rate limits and gateway
+  assertions, use the [instrumentation host](../push-e2e-host/README.md).
 
-Leave **both** Mobile region and base URL blank to exercise legacy push. Changing
-environments can retire the previous Mobile installation.
+Use a **legacy app ID** with both Mobile region and base URL blank to exercise
+legacy push. Changing environments can retire the previous Mobile installation
+in the background.
