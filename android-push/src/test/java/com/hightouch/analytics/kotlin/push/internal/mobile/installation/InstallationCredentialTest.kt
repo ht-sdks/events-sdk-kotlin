@@ -1,6 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.installation
 
 import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
+import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.AndroidDurableFiles
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
 import java.io.File
@@ -12,21 +13,42 @@ import org.junit.jupiter.api.io.TempDir
 
 class InstallationCredentialTest {
     private val id = "792f507c-5697-4b41-98ea-5d3c99b29f01"
-    private val original = InstallationCredential.mint(id, "generation", 42)
+    private val original = InstallationCredential(id, ByteArray(32) { it.toByte() }, 42)
+
+    @Test
+    fun freshSecretsAlwaysGetNewDeviceIds() {
+        val first = InstallationCredential.mint(42)
+        val next = InstallationCredential.mint(42)
+        assertTrue(MobileValidation.deviceId(first.deviceId))
+        assertTrue(MobileValidation.deviceId(next.deviceId))
+        assertFalse(first.deviceId == next.deviceId)
+        assertFalse(first.sameSecret(next))
+    }
+
+    @Test
+    fun legacyV1RetainsTheFullCredentialAndWritesOnlyCurrentFields() {
+        val legacy = """{"v":1,"deviceId":"$id","secret":"${original.secretHeader()}","generation":"old-marker","createdAt":42}"""
+        val restored = (InstallationCredential.parse(legacy.encodeToByteArray()) as CredentialResult.Found).credential
+        assertTrue(original.matches(restored))
+        assertFalse("generation" in restored.plaintext().decodeToString())
+        assertFalse(restored.matches(InstallationCredential(id, ByteArray(32), 42)))
+        assertFalse(restored.matches(InstallationCredential(id, ByteArray(32) { it.toByte() }, 43)))
+        val unknown = legacy.replace("generation", "other")
+        assertEquals(CredentialResult.Lost, InstallationCredential.parse(unknown.encodeToByteArray()))
+    }
 
     @Test
     fun changingInputBytesCannotChangeAnIssuedCredential() {
         val input = ByteArray(32) { it.toByte() }
         val expected = Base64Url.encode(input)
-        val credential = InstallationCredential(id, input, "generation", 42)
+        val credential = InstallationCredential(id, input, 42)
         input.fill(0)
         assertEquals(expected, credential.secretHeader())
     }
 
     @Test
-    fun freshCanonicalSecretRoundTripsWithoutLeakingThroughToString() {
+    fun canonicalSecretRoundTripsWithoutLeakingThroughToString() {
         assertEquals(32, Base64Url.decode(original.secretHeader())!!.size)
-        assertFalse(original.sameSecret(InstallationCredential.mint(id, "generation", 42)))
         val encoded = original.secretHeader()
         assertEquals(43, encoded.length)
         val result = InstallationCredential.parse(original.plaintext()) as CredentialResult.Found
@@ -45,7 +67,7 @@ class InstallationCredentialTest {
             "{}", text.dropLast(1), text.replace(id, id.uppercase()),
             text.replace("-4b41-", "-1b41-"), text.replace("-98ea-", "-f8ea-"),
             text.replace(encoded, "$encoded="), text.replace(encoded, "x".repeat(43)),
-            text.replace(encoded, encoded.dropLast(1)), text.replace(":\"generation\"", ":\"\""),
+            text.replace(encoded, encoded.dropLast(1)), text.replace("\"v\":1", "\"v\":2"),
         )) {
             assertEquals(CredentialResult.Lost, InstallationCredential.parse(invalid.encodeToByteArray()))
         }

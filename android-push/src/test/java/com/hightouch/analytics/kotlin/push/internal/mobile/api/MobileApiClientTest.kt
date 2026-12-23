@@ -54,7 +54,7 @@ internal class MobileApiClientTest {
     private val token = "AbC:abc_X-z9"
     private val jwt = "aaa.bbb.ccc"
     private val version = 4294967297L
-    private val credential = InstallationCredential(device, ByteArray(32) { it.toByte() }, "generation", 0)
+    private val credential = InstallationCredential(device, ByteArray(32) { it.toByte() }, 0)
     private val metadata = buildJsonObject { put("os", "Android") }
     private val server = MockWebServer()
     private val cancelled = CountDownLatch(1)

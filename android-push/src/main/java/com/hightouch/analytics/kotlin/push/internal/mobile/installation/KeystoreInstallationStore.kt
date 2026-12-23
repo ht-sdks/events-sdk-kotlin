@@ -14,12 +14,15 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.state.ReadResult
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.WriteResult
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.UUID
 import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 
 /** Serialized by the engine. Writes create a credential; they never replace an existing one. */
 internal interface InstallationStore {
@@ -38,7 +41,6 @@ internal sealed class CredentialResult {
 internal class InstallationCredential(
     val deviceId: String,
     secret: ByteArray,
-    val generation: String,
     val createdAt: Long,
 ) {
     private val secret = secret.copyOf()
@@ -53,28 +55,30 @@ internal class InstallationCredential(
     override fun toString() = "InstallationCredential(redacted)"
 
     fun matches(other: InstallationCredential) =
-        deviceId == other.deviceId && generation == other.generation &&
-            createdAt == other.createdAt && sameSecret(other)
+        deviceId == other.deviceId && createdAt == other.createdAt && sameSecret(other)
 
     @Serializable
-    private class Plaintext(val v: Int, val deviceId: String, val secret: String, val generation: String, val createdAt: Long)
+    private class Plaintext(val v: Int, val deviceId: String, val secret: String, val createdAt: Long)
 
-    fun plaintext() = Json.encodeToString(Plaintext(1, deviceId, secretHeader(), generation, createdAt))
+    fun plaintext() = Json.encodeToString(Plaintext(1, deviceId, secretHeader(), createdAt))
         .encodeToByteArray()
 
     companion object {
         private const val SECRET_SIZE = 32
 
-        fun mint(deviceId: String, generation: String, createdAt: Long) =
-            InstallationCredential(deviceId, ByteArray(SECRET_SIZE).also(SecureRandom()::nextBytes), generation, createdAt)
+        // A new installation secret always gets a new ID, even after a reset in the same environment.
+        fun mint(createdAt: Long) = InstallationCredential(
+            UUID.randomUUID().toString(), ByteArray(SECRET_SIZE).also(SecureRandom()::nextBytes), createdAt,
+        )
 
         fun parse(plaintext: ByteArray): CredentialResult = try {
-            val value = Json.decodeFromString<Plaintext>(plaintext.decodeToString(throwOnInvalidSequence = true))
+            // Older v1 blobs included a redundant generation. Keep all other fields strict.
+            val fields = Json.decodeFromString<JsonObject>(plaintext.decodeToString(throwOnInvalidSequence = true))
+            val value = Json.decodeFromJsonElement<Plaintext>(JsonObject(fields - "generation"))
             val id = value.deviceId
             require(value.v == 1 && MobileValidation.deviceId(id))
             val secret = requireNotNull(Base64Url.decode(value.secret))
-            require(value.generation.isNotBlank())
-            CredentialResult.Found(InstallationCredential(id, secret, value.generation, value.createdAt))
+            CredentialResult.Found(InstallationCredential(id, secret, value.createdAt))
         } catch (_: Exception) {
             CredentialResult.Lost
         }

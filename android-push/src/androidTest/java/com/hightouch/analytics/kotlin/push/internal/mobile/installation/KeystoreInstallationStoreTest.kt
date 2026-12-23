@@ -29,7 +29,7 @@ class KeystoreInstallationStoreTest {
     private val otherKey = UUID.randomUUID().toString().replace("-", "")
     private val alias = "hightouch.push.mobile.$key"
     private val path = "$key/credential.bin"
-    private val credential = InstallationCredential.mint(UUID.randomUUID().toString(), "generation", 42)
+    private val credential = InstallationCredential.mint(42)
     private val root = File(InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir.canonicalFile, "test-$key")
     private val files = AndroidDurableFiles(root)
     private val store = KeystoreInstallationStore(files, key) { true }
@@ -65,7 +65,7 @@ class KeystoreInstallationStoreTest {
             assertFalse(text.contains(credential.deviceId))
         }
         val restarted = KeystoreInstallationStore(files, key) { true }
-        assertFalse(restarted.write(InstallationCredential.mint(UUID.randomUUID().toString(), "new", 43)))
+        assertFalse(restarted.write(InstallationCredential.mint(43)))
         assertTrue((restarted.read() as CredentialResult.Found).credential.matches(credential))
         assertTrue(restarted.delete())
         assertEquals(ReadResult.Missing, files.read(path))

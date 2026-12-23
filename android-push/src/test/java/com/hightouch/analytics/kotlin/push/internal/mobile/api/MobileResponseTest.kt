@@ -19,7 +19,7 @@ internal class MobileResponseTest {
     private val key = "22222222-2222-4222-8222-222222222222"
     private val topic = "33333333-3333-4333-8333-333333333333"
     private val env = MobileEnvironment(topic, "https://mobile.hightouch.dev/v1/mobile")
-    private val credential = InstallationCredential(device, ByteArray(32), "generation", 0)
+    private val credential = InstallationCredential(device, ByteArray(32), 0)
     private val write = MobileRequest(env, MobilePayload.token(device, "token", 1), credential, idempotencyKey = key)
     private val probe = MobileRequest(env, MobilePayload.state(device, key), credential)
     private val MobileResponse.current get() = (data as MobileSuccess.Device).snapshot
@@ -67,7 +67,7 @@ internal class MobileResponseTest {
         val body = MobilePayload.register(device, "token", startLinkIntent = true)
         server.send(MobileRequest(env, body, credential, idempotencyKey = key))
         server.device(device).provider = "invalid"
-        val replacement = InstallationCredential(topic, ByteArray(32) { 1 }, "replacement", 1L)
+        val replacement = InstallationCredential(topic, ByteArray(32) { 1 }, 1L)
         val guest = MobilePayload.register(topic, "token")
         fun register(json: MobilePayload) = MobileRequest(env, json, replacement, idempotencyKey = device)
         val data = server.send(register(guest)).current
