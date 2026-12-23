@@ -33,6 +33,9 @@ internal object MobileValidation {
 
     fun lowercaseUuid(value: String): Boolean = appId(value) && value.none { it in 'A'..'F' }
 
+    fun deviceId(value: String): Boolean =
+        lowercaseUuid(value) && value[14] == '4' && value[19] in "89ab"
+
     fun topicId(value: String): Boolean = lowercaseUuid(value)
 
     fun userId(value: String): Boolean = identifier(value, linkOverhead)
