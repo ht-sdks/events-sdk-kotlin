@@ -1,6 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.engine
 
 import com.hightouch.analytics.kotlin.push.HightouchPushAuthFailure.Disposition
+import com.hightouch.analytics.kotlin.push.HightouchPushConsentVersion
 import com.hightouch.analytics.kotlin.push.HightouchPushConsentVersionReason
 import com.hightouch.analytics.kotlin.push.HightouchPushDataDeletionStatus as Deletion
 import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult as Identify
@@ -511,6 +512,157 @@ class MobileAcceptanceTest {
             turn { if (erase) wipe() else logout() }
             assertEquals(now, server.calls(if (erase) WIPE else UNLINK).single().at)
             if (erase) assertTrue(original.revoked) else assertEquals("guest", original.state)
+        }
+    }
+
+    @Test fun `a paused account switch unlinks A and keeps B until collection resumes`() = handset {
+        start()
+        result(identify("A"))
+        turn { collection(false) }
+        val before = calls.size
+        turn { identify("B") }
+        assertEquals(listOf(UNLINK), calls.drop(before).map { it.op })
+        assertEquals("guest", device.state)
+        assertEquals("B", disk.user)
+        assertFalse(engine.pending)
+        start()
+        assertEquals("guest", device.state)
+        turn { collection(true) }
+        assertEquals("B", device.user)
+    }
+
+    @Test fun `identifying B preserves a throttled logout across restart with collection off`() = handset {
+        start()
+        result(identify("A"))
+        turn { collection(false) }
+        server.reject(UNLINK, 429, "rate_limited", 60)
+        turn { logout() }
+        turn { identify("B") }
+        start()
+        advance(59_999)
+        assertEquals("A", device.user)
+        assertTrue(engine.pending)
+        assertEquals(1, server.calls(UNLINK).size)
+        advance(1)
+        assertEquals(2, server.calls(UNLINK).size)
+        assertEquals("guest", device.state)
+        assertEquals("B", disk.user)
+        assertFalse(engine.pending)
+    }
+
+    @Test fun `a dropped switch logout is resolved by receipt before linking B`() = handset {
+        start()
+        result(identify("A"))
+        turn { collection(false) }
+        server.drop(UNLINK)
+        turn { identify("B") }
+        val unlink = server.calls(UNLINK).single()
+        assertEquals(unlink.key, disk.inFlight?.key)
+        assertEquals("guest", device.state)
+        start()
+        advance(1_000)
+        assertEquals(unlink.key, server.calls(STATE).single().fields.text("requestId"))
+        assertFalse(engine.pending)
+        assertEquals("B", disk.user)
+        turn { collection(true) }
+        assertEquals("B", device.user)
+        assertEquals(1, server.calls(UNLINK).size)
+    }
+
+    @Test fun `pausing a throttled switch schedules cleanup without waiting for the hold budget`() = handset {
+        start()
+        result(identify("A"))
+        server.reject(LINK_INTENT, 429, "rate_limited", 60)
+        turn { identify("B") }
+        assertEquals("A", device.user)
+        start()
+        turn { collection(false) }
+        assertEquals(listOf(true), enqueued)
+        assertEquals("guest", device.state)
+        advance(60_000)
+        assertEquals("guest", device.state)
+        turn { collection(true) }
+        assertEquals("B", device.user)
+    }
+
+    @Test fun `pausing while the switch intent commits preserves the new intent`() = handset {
+        start()
+        result(identify("A"))
+        server.hold(LINK_INTENT)
+        turn { identify("B") }
+        val intent = calls.last()
+        turn { collection(false) }
+        turn { server.complete(intent) }
+        start()
+        assertTrue(disk.ownsIntent)
+        assertFalse(engine.pending)
+        assertTrue(server.calls(UNLINK).isEmpty())
+        turn { collection(true) }
+        assertEquals(intent.key, server.calls(LINK).last().fields.text("intentRequestId"))
+        assertEquals("B", device.user)
+    }
+
+    @Test fun `a paused same-user JWT upgrade leaves the existing link in place`() = handset {
+        server.policy = FakeMobileServer.Policy.OFF
+        start()
+        result(identify("A", null))
+        turn { collection(false) }
+        turn { engine.setJwt("A", "fresh.jwt.value") }
+        assertFalse(state.linked)
+        start()
+        assertFalse(engine.pending)
+        assertTrue(server.calls(UNLINK).isEmpty())
+        assertEquals("A", device.user)
+    }
+
+    @Test fun `a rejected unlink defers unsubscribe but cannot block a later link version`() = handset {
+        start()
+        result(identify("A"))
+        turn { collection(false) }
+        server.reject(UNLINK, 400, "invalid_request")
+        turn { identify("B") }
+        val version = HightouchPushConsentVersion.fromExternal("choice")
+        assertEquals(Subscription.Deferred("unlinking"), result(consent("B", status = UNSUBSCRIBED, version = version)))
+        assertTrue(server.calls(PROFILE_UPDATE).isEmpty())
+        turn { collection(true) }
+        assertEquals("B", device.user)
+        turn { collection(false) }
+        turn { identify("C") }
+        assertEquals("guest", device.state)
+        assertEquals("C", disk.user)
+    }
+
+    @Test fun `a new link version still respects the server safety rate limit`() = handset {
+        start()
+        result(identify("A"))
+        turn { collection(false) }
+        server.reject(UNLINK, 429, "rate_limited", 60)
+        turn { identify("B") }
+        turn { collection(true) }
+        assertEquals("B", device.user)
+        turn { logout() }
+        advance(59_999)
+        assertEquals("B", device.user)
+        assertEquals(1, server.calls(UNLINK).size)
+        advance(1)
+        assertEquals("guest", device.state)
+    }
+
+    @Test fun `a lost token reply and throttled probe do not delay logout or a paused switch`() {
+        for (switch in listOf(false, true)) handset {
+            start()
+            result(identify("A"))
+            server.drop(TOKEN)
+            turn { rotate() }
+            server.reject(STATE, 429, "rate_limited", 60)
+            advance(1_000)
+            assertTrue(state.wait(Pool.STANDARD, time) > 0)
+            turn { collection(false) }
+            turn { if (switch) identify("B") else logout() }
+            assertEquals("guest", device.state)
+            assertEquals(ROTATED, device.token)
+            assertEquals(if (switch) "B" else null, disk.user)
+            assertFalse(engine.pending)
         }
     }
 
