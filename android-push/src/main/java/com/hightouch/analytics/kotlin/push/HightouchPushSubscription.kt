@@ -98,9 +98,7 @@ sealed class HightouchPushSubscriptionResult {
         override fun toString(): String = "NeedsVersion(reason=$reason)"
     }
 
-    object StaleConsent : HightouchPushSubscriptionResult() {
-        override fun toString(): String = "StaleConsent"
-    }
+    data object StaleConsent : HightouchPushSubscriptionResult()
 
     /** The write may have succeeded. [current] is a subsequent read when available, not a receipt. */
     class Indeterminate(val current: HightouchPushSubscription? = null) : HightouchPushSubscriptionResult() {
@@ -109,9 +107,7 @@ sealed class HightouchPushSubscriptionResult {
         override fun toString(): String = "Indeterminate(current=$current)"
     }
 
-    object NotGuest : HightouchPushSubscriptionResult() {
-        override fun toString(): String = "NotGuest"
-    }
+    data object NotGuest : HightouchPushSubscriptionResult()
 
     class AuthenticationFailed(val error: HightouchPushJwtError) : HightouchPushSubscriptionResult() {
         override fun equals(other: Any?): Boolean = other is AuthenticationFailed && error == other.error
@@ -137,7 +133,5 @@ sealed class HightouchPushSubscriptionResult {
         override fun toString(): String = "Rejected"
     }
 
-    object Superseded : HightouchPushSubscriptionResult() {
-        override fun toString(): String = "Superseded"
-    }
+    data object Superseded : HightouchPushSubscriptionResult()
 }
