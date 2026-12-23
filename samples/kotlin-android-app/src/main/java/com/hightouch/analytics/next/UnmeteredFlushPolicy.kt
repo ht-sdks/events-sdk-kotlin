@@ -17,11 +17,7 @@ import java.lang.ref.WeakReference
  */
 class UnmeteredFlushPolicy(context: Context) : FlushPolicy {
 
-    lateinit var weakContext: WeakReference<Context>
-
-    init {
-        weakContext = WeakReference(context)
-    }
+    private val weakContext = WeakReference(context)
 
     @RequiresApi(Build.VERSION_CODES.S)
     override fun shouldFlush(): Boolean {

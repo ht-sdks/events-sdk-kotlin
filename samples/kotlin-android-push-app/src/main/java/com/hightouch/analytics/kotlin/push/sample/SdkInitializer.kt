@@ -3,9 +3,12 @@ package com.hightouch.analytics.kotlin.push.sample
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.hightouch.analytics.kotlin.android.Analytics
+import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.push.HightouchAction
 import com.hightouch.analytics.kotlin.push.HightouchActionContext
 import com.hightouch.analytics.kotlin.push.HightouchCustomActionHandler
+import com.hightouch.analytics.kotlin.push.HightouchMobileRegion
 import com.hightouch.analytics.kotlin.push.HightouchPush
 import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.HightouchUrlHandler
@@ -13,7 +16,7 @@ import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessagesChange
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessagesConfig
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessagesListener
-import com.hightouch.analytics.kotlin.android.Analytics
+import com.hightouch.analytics.kotlin.push.setMobileBaseUrlOverride
 
 /**
  * Single place that decides how to call [HightouchPush.initialize]. Called from
@@ -24,13 +27,18 @@ internal object SdkInitializer {
 
     private const val TAG = "HightouchPushSample"
 
+    var jwtEndpoint: JwtEndpoint? = null
+        private set
+
     /**
      * @return true if the SDK was (re-)initialized; false if credentials are missing.
      */
+    @OptIn(InternalHightouchApi::class)
     fun initialize(context: Context, prefs: AppPreferences): Boolean {
-        val writeKey = prefs.effectiveWriteKey
-        val appId = prefs.effectiveAppId
-        val apiHost = prefs.effectiveApiHost.takeIf { it.isNotBlank() }
+        val settings = prefs.load()
+        val writeKey = settings.writeKey
+        val appId = settings.appId
+        val apiHost = settings.apiHost.takeIf { it.isNotBlank() }
 
         if (writeKey.isBlank() || appId.isBlank()) {
             Log.w(TAG, "writeKey and appId required; falling back to placeholder screen.")
@@ -38,17 +46,25 @@ internal object SdkInitializer {
         }
 
         val appContext = context.applicationContext
+        val region = settings.mobileRegion.takeIf { it.isNotBlank() }?.let { HightouchMobileRegion.fromRawValue(it) }
+        jwtEndpoint = if (region == null) null else JwtEndpoint.parse(settings.jwtUrl)?.let { JwtEndpoint(it, appId) }
+        val messages = HightouchMessagesConfig.Builder()
+            .setListener(SampleMessagesListener)
+            .setMessagesHost(settings.messagesHost.takeIf { it.isNotBlank() })
+            .build()
         val config = HightouchPushConfig.Builder(appId)
+            .setMobileRegion(region)
+            .setMobileBaseUrlOverride(settings.mobileBaseUrl.takeIf { it.isNotBlank() })
+            .setAuthHandler(jwtEndpoint?.authHandler)
             .setUrlHandler(SampleUrlHandler)
             .setCustomActionHandler(SampleCustomActionHandler)
             // Registered here — SdkInitializer runs from Application.onCreate — so the listener
             // exists even when FCM cold-starts the process in the background for a silent push.
             .setSilentPushListener { customData ->
-                Log.i(TAG, "silentPushListener: customData=$customData")
                 SilentPushStore.append(appContext, customData)
             }
             .setAllowedProtocols(listOf("hightouchsample"))
-            .setMessages(HightouchMessagesConfig.Builder().setListener(SampleMessagesListener).build())
+            .setMessages(messages)
             // Small icon is declared in AndroidManifest.xml via the meta-data
             // `com.hightouch.push.default_notification_icon`. That's the recommended pattern;
             // setSmallIconResId(...) on the Builder is available as a programmatic alternative.
@@ -85,17 +101,14 @@ internal object SdkInitializer {
 
     private object SampleUrlHandler : HightouchUrlHandler {
         override fun handleUrl(url: Uri, context: HightouchActionContext): Boolean {
-            Log.i(TAG, "urlHandler: url=$url source=${context.source}")
+            Log.i(TAG, "urlHandler: source=${context.source}")
             return false // let the SDK do default Intent.ACTION_VIEW
         }
     }
 
     private object SampleCustomActionHandler : HightouchCustomActionHandler {
         override fun handleAction(action: HightouchAction, context: HightouchActionContext): Boolean {
-            Log.i(
-                TAG,
-                "customActionHandler: type=${action.type} data=${action.data} source=${context.source}",
-            )
+            Log.i(TAG, "customActionHandler: source=${context.source}")
             return true
         }
     }

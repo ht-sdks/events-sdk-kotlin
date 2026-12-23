@@ -1,11 +1,11 @@
 package com.hightouch.analytics.next
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
-import android.media.AudioAttributes
-import android.os.Build
+import android.content.pm.PackageManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.google.firebase.messaging.FirebaseMessagingService
@@ -15,12 +15,6 @@ import kotlinx.serialization.json.put
 
 class MyFirebaseService : FirebaseMessagingService() {
 
-    val TAG = "MyFirebaseService"
-
-    override fun onNewToken(token: String) {
-        Log.e(TAG, token)
-    }
-
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         Log.d("SegmentSample", "push notification received")
         super.onMessageReceived(remoteMessage)
@@ -28,7 +22,7 @@ class MyFirebaseService : FirebaseMessagingService() {
         val title = data["title"]
         val body = data["content"]
 
-        MainApplication.analytics.track("Push Notification Received", buildJsonObject {
+        MainApplication.analytics?.track("Push Notification Received", buildJsonObject {
             val campaign = buildJsonObject {
                 put("medium", "Push")
                 put("source", "FCM")
@@ -41,17 +35,10 @@ class MyFirebaseService : FirebaseMessagingService() {
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             putExtra("push_notification", true)
         }
-        val pi = PendingIntent.getActivity(applicationContext, 101, intent, 0)
+        val pi = PendingIntent.getActivity(applicationContext, 101, intent, PendingIntent.FLAG_IMMUTABLE)
         val nm = applicationContext.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        var channel: NotificationChannel? = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val att = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-            channel = NotificationChannel("222", "my_channel", NotificationManager.IMPORTANCE_HIGH)
-            nm.createNotificationChannel(channel)
-        }
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        nm.createNotificationChannel(NotificationChannel("222", "my_channel", NotificationManager.IMPORTANCE_HIGH))
         val builder = NotificationCompat.Builder(applicationContext, "222")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(body)

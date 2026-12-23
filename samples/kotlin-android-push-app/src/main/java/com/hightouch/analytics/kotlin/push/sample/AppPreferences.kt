@@ -2,6 +2,18 @@ package com.hightouch.analytics.kotlin.push.sample
 
 import android.content.Context
 
+internal data class AppSettings(
+    val writeKey: String,
+    val appId: String,
+    val apiHost: String,
+    val mobileRegion: String,
+    val mobileBaseUrl: String,
+    val messagesHost: String,
+    val jwtUrl: String,
+) {
+    override fun toString() = "AppSettings(redacted)"
+}
+
 /**
  * Stores runtime overrides for the SDK credentials. Mirrors the iOS app's UserDefaults-backed
  * overrides on `SettingsView`.
@@ -11,55 +23,40 @@ class AppPreferences(context: Context) {
     private val prefs =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    var writeKey: String?
-        get() = prefs.getString(KEY_WRITE_KEY, null)
-        set(v) { prefs.edit().putStringOrRemove(KEY_WRITE_KEY, v).apply() }
+    private val mobileRegion get() = prefs.getString("mobileRegion", BuildConfig.HIGHTOUCH_MOBILE_REGION).orEmpty()
+    private val mobileBaseUrl get() = prefs.getString("mobileBaseUrl", BuildConfig.HIGHTOUCH_MOBILE_BASE_URL).orEmpty()
 
-    var appId: String?
-        get() = prefs.getString(KEY_APP_ID, null)
-        set(v) { prefs.edit().putStringOrRemove(KEY_APP_ID, v).apply() }
+    val mobileConfigured get() = mobileRegion.isNotBlank() || mobileBaseUrl.isNotBlank()
 
-    var apiHost: String?
-        get() = prefs.getString(KEY_API_HOST, null)
-        set(v) { prefs.edit().putStringOrRemove(KEY_API_HOST, v).apply() }
+    // An explicit empty override can turn off Mobile or the JWT endpoint even when
+    // local.properties supplies defaults. Only the endpoint URL belongs here, never a JWT.
+    internal fun load() = AppSettings(
+        writeKey = prefs.getString("writeKey", BuildConfig.HIGHTOUCH_WRITE_KEY).orEmpty(),
+        appId = prefs.getString("appId", BuildConfig.HIGHTOUCH_APP_ID).orEmpty(),
+        apiHost = prefs.getString("apiHost", BuildConfig.HIGHTOUCH_API_HOST).orEmpty(),
+        mobileRegion = mobileRegion,
+        mobileBaseUrl = mobileBaseUrl,
+        messagesHost = prefs.getString("messagesHost", BuildConfig.HIGHTOUCH_MESSAGES_HOST).orEmpty(),
+        jwtUrl = prefs.getString("jwtUrl", BuildConfig.HIGHTOUCH_JWT_URL).orEmpty(),
+    )
 
-    /** Effective write key — runtime override wins, BuildConfig is the fallback. */
-    val effectiveWriteKey: String
-        get() = writeKey?.takeIf { it.isNotBlank() }
-            ?: BuildConfig.HIGHTOUCH_WRITE_KEY
-
-    val effectiveAppId: String
-        get() = appId?.takeIf { it.isNotBlank() }
-            ?: BuildConfig.HIGHTOUCH_APP_ID
-
-    val effectiveApiHost: String
-        get() = apiHost?.takeIf { it.isNotBlank() }
-            ?: BuildConfig.HIGHTOUCH_API_HOST
-
-    /**
-     * Read-only views of the BuildConfig defaults (i.e. the `hightouch.*` values baked in from
-     * `local.properties` at build time). Surfaced so the Settings UI can show them as
-     * placeholder hints without importing `BuildConfig` directly.
-     */
-    val defaultWriteKey: String get() = BuildConfig.HIGHTOUCH_WRITE_KEY
-    val defaultAppId: String get() = BuildConfig.HIGHTOUCH_APP_ID
-    val defaultApiHost: String get() = BuildConfig.HIGHTOUCH_API_HOST
+    internal fun save(settings: AppSettings) {
+        prefs.edit()
+            .putString("writeKey", settings.writeKey)
+            .putString("appId", settings.appId)
+            .putString("apiHost", settings.apiHost)
+            .putString("mobileRegion", settings.mobileRegion)
+            .putString("mobileBaseUrl", settings.mobileBaseUrl)
+            .putString("messagesHost", settings.messagesHost)
+            .putString("jwtUrl", settings.jwtUrl)
+            .apply()
+    }
 
     fun resetOverrides() {
         prefs.edit().clear().apply()
     }
 
-    private fun android.content.SharedPreferences.Editor.putStringOrRemove(
-        key: String,
-        value: String?,
-    ): android.content.SharedPreferences.Editor {
-        return if (value.isNullOrBlank()) remove(key) else putString(key, value)
-    }
-
     companion object {
         private const val FILE = "hightouch_push_sample"
-        private const val KEY_WRITE_KEY = "writeKey"
-        private const val KEY_APP_ID = "appId"
-        private const val KEY_API_HOST = "apiHost"
     }
 }

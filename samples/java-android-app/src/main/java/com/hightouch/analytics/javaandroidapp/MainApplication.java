@@ -1,13 +1,13 @@
 package com.hightouch.analytics.javaandroidapp;
 
-import android.app.Application;
+import androidx.multidex.MultiDexApplication;
 
 import com.hightouch.analytics.kotlin.android.AndroidAnalyticsKt;
 import com.hightouch.analytics.kotlin.core.Analytics;
 
 import kotlin.Unit;
 
-public class MainApplication extends Application {
+public class MainApplication extends MultiDexApplication {
     private Analytics mainAnalytics;
 
     @Override
