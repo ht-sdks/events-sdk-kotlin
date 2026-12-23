@@ -1,7 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile
 
-import com.hightouch.analytics.kotlin.push.HightouchMobileRegion
 import com.hightouch.analytics.kotlin.push.HightouchPushConfig
+import com.hightouch.analytics.kotlin.push.MobileRegion
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
@@ -27,10 +27,9 @@ internal class MobileEnvironment(val appId: String, val baseUrl: String) {
 
         /** Null means legacy only if both region and override are absent; otherwise invalid. */
         fun from(config: HightouchPushConfig): MobileEnvironment? {
-            val regionalUrl = when (config.mobileRegion) {
-                HightouchMobileRegion.AWS_US_EAST_1 -> "https://api.us-east-1.hightouch.com/v1/mobile"
-                HightouchMobileRegion.AWS_US_EAST_2 -> "https://api.us-east-2.hightouch.com/v1/mobile"
-                else -> return null
+            val regionalUrl = when (config.mobileRegion?.supported ?: return null) {
+                MobileRegion.US_EAST_1 -> "https://api.us-east-1.hightouch.com/v1/mobile"
+                MobileRegion.US_EAST_2 -> "https://api.us-east-2.hightouch.com/v1/mobile"
             }
             if (!MobileValidation.appId(config.appId)) return null
             val url = canonicalUrl(config.mobileBaseUrl ?: regionalUrl) ?: return null

@@ -22,6 +22,7 @@ import com.hightouch.analytics.kotlin.push.internal.PushPreferences
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileBinding
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobilePlatform
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
+import com.hightouch.analytics.kotlin.push.internal.mobile.engine.ConsentCoordinator
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessages
 import com.hightouch.analytics.kotlin.android.Analytics as AndroidAnalytics
 import com.hightouch.analytics.kotlin.core.Analytics
@@ -682,7 +683,7 @@ object HightouchPush {
         pkid: String,
         topicId: String,
         jwt: String? = null,
-    ): HightouchPushSubscriptionResult = consent(pkid, topicId, jwt = jwt)
+    ): HightouchPushSubscriptionResult = consent { it.getSubscription(pkid, topicId, jwt) }
 
     @JvmStatic
     @JvmOverloads
@@ -699,7 +700,7 @@ object HightouchPush {
         pkid: String,
         topicId: String,
         jwt: String? = null,
-    ): HightouchPushSubscriptionResult = consent(pkid, topicId, prepare = true, jwt = jwt)
+    ): HightouchPushSubscriptionResult = consent { it.prepareSubscriptionUpdate(pkid, topicId, jwt) }
 
     @JvmStatic
     @JvmOverloads
@@ -718,7 +719,7 @@ object HightouchPush {
         status: HightouchPushSubscriptionStatus,
         version: HightouchPushConsentVersion?,
         jwt: String? = null,
-    ): HightouchPushSubscriptionResult = consent(pkid, topicId, status = status, version = version, jwt = jwt)
+    ): HightouchPushSubscriptionResult = consent { it.updateSubscription(pkid, topicId, status, version, jwt) }
 
     @JvmStatic
     @JvmOverloads
@@ -734,7 +735,7 @@ object HightouchPush {
     /** Read a guest subscription for this installation. */
     @JvmSynthetic
     suspend fun getGuestSubscription(topicId: String): HightouchPushSubscriptionResult =
-        consent(null, topicId)
+        consent { it.getGuestSubscription(topicId) }
 
     @JvmStatic
     fun getGuestSubscription(
@@ -748,7 +749,7 @@ object HightouchPush {
         topicId: String,
         status: HightouchPushSubscriptionStatus,
         version: HightouchPushConsentVersion?,
-    ): HightouchPushSubscriptionResult = consent(null, topicId, status = status, version = version)
+    ): HightouchPushSubscriptionResult = consent { it.updateGuestSubscription(topicId, status, version) }
 
     @JvmStatic
     fun updateGuestSubscription(
@@ -759,17 +760,12 @@ object HightouchPush {
     ) = deliver(callback) { updateGuestSubscription(topicId, status, version) }
 
     private suspend fun consent(
-        pkid: String?,
-        topicId: String,
-        prepare: Boolean = false,
-        status: HightouchPushSubscriptionStatus? = null,
-        version: HightouchPushConsentVersion? = null,
-        jwt: String? = null,
+        operation: suspend (ConsentCoordinator) -> HightouchPushSubscriptionResult,
     ): HightouchPushSubscriptionResult {
         currentCoroutineContext().ensureActive()
         val binding = mobileBinding
         if (binding == null || !binding.mobile) return HightouchPushSubscriptionResult.Unavailable(notConfigured)
-        return binding.consent(pkid, topicId, prepare, status, version, jwt)
+        return binding.consent(operation)
     }
 
     private fun <T> deliver(callback: HightouchPushCallback<T>, operation: suspend () -> T) {

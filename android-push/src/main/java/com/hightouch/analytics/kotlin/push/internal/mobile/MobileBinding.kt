@@ -12,6 +12,7 @@ import com.hightouch.analytics.kotlin.core.reportInternalError
 import com.hightouch.analytics.kotlin.push.*
 import com.hightouch.analytics.kotlin.push.HightouchPushUnavailableReason as Reason
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileApiClient
+import com.hightouch.analytics.kotlin.push.internal.mobile.engine.ConsentCoordinator
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.MobileSyncEngine
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.State
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.KeystoreInstallationStore
@@ -167,9 +168,8 @@ internal class MobileBinding private constructor(
     }
 
     suspend fun consent(
-        pkid: String?, topicId: String, prepare: Boolean, status: HightouchPushSubscriptionStatus?,
-        version: HightouchPushConsentVersion?, jwt: String?,
-    ) = current()?.consent(pkid, topicId, prepare, status, version, jwt)
+        operation: suspend (ConsentCoordinator) -> HightouchPushSubscriptionResult,
+    ) = current()?.let { operation(it.subscriptions) }
         ?: HightouchPushSubscriptionResult.Unavailable(if (!analytics.enabled) Reason.SDK_DISABLED else reason)
 
     suspend fun healthCheck(): String = environment?.takeIf { scope.isActive && !off && analytics.enabled }
@@ -188,15 +188,15 @@ internal class MobileBinding private constructor(
             put("phase", if (server != null) "confirmed" else "unconfirmed")
             val suffix = current.token?.takeIf { it.length > 4 }?.takeLast(4).orEmpty()
             put("observedSuffix", suffix)
-            if (current.token?.let(MobileHash::sha256) == ack?.token) put("acknowledgedSuffix", suffix)
+            if (current.token?.let(MobileHash::sha256) == ack?.tokenHash) put("acknowledgedSuffix", suffix)
             put("inFlight", inFlight?.op?.name.orEmpty())
             put("retryFloors", retryAt.toString())
             server?.let {
                 put("stateSeq", it.stateSeq.toString())
-                put("linkState", it.linkState)
+                put("linkState", it.linkState.wire)
                 put("linkVersion", it.linkVersion.toString())
                 put("tokenVersion", it.tokenVersion.toString())
-                put("providerStatus", it.providerStatus)
+                put("providerStatus", it.providerStatus.wire)
                 put("linkVerified", it.linkVerified.toString())
             }
         }
