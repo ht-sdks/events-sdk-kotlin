@@ -2,13 +2,13 @@ package com.hightouch.analytics.kotlin.push.internal.mobile.engine
 
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileHash
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
-import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileBodies
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileRequest
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileResponse
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileTransport
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation.*
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.flag
+import com.hightouch.analytics.kotlin.push.internal.mobile.api.jsonObjectOrNull
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.text
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.version
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
@@ -129,7 +129,7 @@ internal class FakeMobileServer(
             val fields = if (request.operation.method == "DELETE") {
                 check(request.body == null && request.linkVersion != null)
                 JsonObject(emptyMap())
-            } else MobileBodies.parse(request.operation, checkNotNull(request.body))
+            } else checkNotNull(request.body?.jsonObjectOrNull())
             check(request.operation.profile == (request.credential == null))
             check(request.jwt == null || request.operation == LINK || request.operation.profile)
             check(request.cancelIntent == null || request.operation == UNLINK)
@@ -188,7 +188,7 @@ internal class FakeMobileServer(
         val credential = checkNotNull(request.credential)
         val id = credential.deviceId
         val existing = devices[id]
-        if (existing != null && !existing.credential.secret.contentEquals(credential.secret)) {
+        if (existing != null && !existing.credential.sameSecret(credential)) {
             return failure(401, "installation_invalid")
         }
         val probeKey = key ?: fields.text("requestId")

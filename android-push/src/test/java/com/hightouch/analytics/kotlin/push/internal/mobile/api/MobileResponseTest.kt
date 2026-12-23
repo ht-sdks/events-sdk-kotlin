@@ -1,5 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
+import com.hightouch.analytics.kotlin.push.HightouchPushSubscription.Source
+import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus as Status
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.CrashPoints
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.FakeMobileServer
@@ -18,8 +20,9 @@ internal class MobileResponseTest {
     private val topic = "33333333-3333-4333-8333-333333333333"
     private val env = MobileEnvironment(topic, "https://mobile.hightouch.dev/v1/mobile")
     private val credential = InstallationCredential(device, ByteArray(32), "generation", 0)
-    private val write = MobileRequest(env, Operation.TOKEN, credential, idempotencyKey = key)
-    private val probe = MobileRequest(env, Operation.STATE, credential, MobileBodies.state(device, key))
+    private val write = MobileRequest(env, MobilePayload.token(device, "token", 1), credential, idempotencyKey = key)
+    private val probe = MobileRequest(env, MobilePayload.state(device, key), credential)
+    private val MobileResponse.current get() = (data as MobileSuccess.Device).snapshot
     private val snapshot = """"deviceId":"$device","linkState":"guest","linkVersion":0,"tokenVersion":4,"stateSeq":4294967297,"providerStatus":"active","linkVerified":false"""
     private val receipt = """"requestId":"$key","outcome":"applied""""
 
@@ -33,53 +36,62 @@ internal class MobileResponseTest {
     fun `registration owns a cancellable intent at version zero and a replay returns current state`() = runBlocking {
         val server = FakeMobileServer(CrashPoints(null), { 0L }) { _, _ -> }
         fun register(start: Boolean) = MobileRequest(
-            env, Operation.REGISTER, credential, MobileBodies.register(device, "token", startLinkIntent = start),
+            env, MobilePayload.register(device, "token", startLinkIntent = start), credential,
             idempotencyKey = key,
         )
         fun cancel(intent: String) = MobileRequest(
-            env, Operation.UNLINK, credential, cancelIntent = intent, idempotencyKey = topic, linkVersion = 0,
+            env, MobilePayload.unlink(0, intent), credential, idempotencyKey = topic,
         )
-        val pending = server.send(register(true)).data!!
-        assertEquals("link_pending", pending.text("linkState"))
-        assertEquals(0L, pending.version("linkVersion"))
-        assertEquals(key, pending.text("intentRequestId"))
+        val pending = server.send(register(true)).current
+        assertEquals(LinkStatus.LINK_PENDING, pending.linkState)
+        assertEquals(0L, pending.linkVersion)
+        assertEquals(key, pending.intentRequestId)
         assertEquals("idempotency_conflict", server.send(register(false)).code)
-        val read = MobileRequest(env, Operation.GUEST_READ, credential, MobileBodies.guestRead(device, 0, topic))
+        val read = MobileRequest(env, MobilePayload.guestRead(device, 0, topic), credential)
         assertEquals("stale_link", server.send(read).code)
         assertEquals("stale_link", server.send(cancel(device)).code)
         assertTrue(server.send(cancel(key)).success)
         val replay = server.send(register(true))
         assertEquals("duplicate", replay.outcome)
-        val guest = replay.data!!
-        assertEquals("guest", guest.text("linkState"))
-        assertEquals(1L, guest.version("linkVersion"))
-        assertNull(guest.text("intentRequestId"))
-        val current = MobileRequest(env, Operation.GUEST_READ, credential, MobileBodies.guestRead(device, 1, topic))
-        assertEquals("default", server.send(current).data!!.text("source"))
+        val guest = replay.current
+        assertEquals(LinkStatus.GUEST, guest.linkState)
+        assertEquals(1L, guest.linkVersion)
+        assertNull(guest.intentRequestId)
+        val current = MobileRequest(env, MobilePayload.guestRead(device, 1, topic), credential)
+        assertEquals(Source.DEFAULT, (server.send(current).data as MobileSuccess.Subscription).source)
     }
 
     @Test
     fun `reinstall inherits provider rejection but starts a fresh guest session`() = runBlocking {
         val server = FakeMobileServer(CrashPoints(null), { 0L }) { _, _ -> }
-        val body = MobileBodies.register(device, "token", startLinkIntent = true)
-        server.send(MobileRequest(env, Operation.REGISTER, credential, body, idempotencyKey = key))
+        val body = MobilePayload.register(device, "token", startLinkIntent = true)
+        server.send(MobileRequest(env, body, credential, idempotencyKey = key))
         server.device(device).provider = "invalid"
         val replacement = InstallationCredential(topic, ByteArray(32) { 1 }, "replacement", 1L)
-        val guest = MobileBodies.register(topic, "token")
-        fun register(json: String) = MobileRequest(env, Operation.REGISTER, replacement, json, idempotencyKey = device)
-        val data = server.send(register(guest)).data!!
+        val guest = MobilePayload.register(topic, "token")
+        fun register(json: MobilePayload) = MobileRequest(env, json, replacement, idempotencyKey = device)
+        val data = server.send(register(guest)).current
         assertTrue(server.device(device).revoked)
-        assertEquals("invalid", data.text("providerStatus"))
-        assertEquals("guest", data.text("linkState"))
-        assertNull(data.text("intentRequestId"))
-        val explicit = guest.dropLast(1) + ""","startLinkIntent":false}"""
+        assertEquals(ProviderStatus.INVALID, data.providerStatus)
+        assertEquals(LinkStatus.GUEST, data.linkState)
+        assertNull(data.intentRequestId)
+        val explicit = MobilePayload.register(topic, "token", startLinkIntent = false)
         assertEquals("duplicate", server.send(register(explicit)).outcome)
+        val fields = guest.body!!.jsonObjectOrNull()!!
+        val withFalse = (guest.body.dropLast(1) + ""","startLinkIntent":false}""").jsonObjectOrNull()!!
+        assertEquals(
+            FakeMobileServer.Call(register(guest), fields, 0).digest,
+            FakeMobileServer.Call(register(guest), withFalse, 0).digest,
+        )
     }
 
     @Test
     fun `only a complete nested receipt proves a write even when outer ID matches`() {
-        for (operation in listOf(Operation.REGISTER, Operation.TOKEN, Operation.LINK_INTENT, Operation.LINK, Operation.UNLINK)) {
-            val request = MobileRequest(env, operation, credential, idempotencyKey = key)
+        for (payload in listOf(
+            MobilePayload.register(device, "token"), write.payload, MobilePayload.linkIntent(device, 1),
+            MobilePayload.link(device, 1, topic, "U"), MobilePayload.unlink(1),
+        )) {
+            val request = MobileRequest(env, payload, credential, idempotencyKey = key)
             assertTrue(decode(request, "$snapshot,$receipt").success)
             assertTrue(decode(request, snapshot).ambiguous)
         }
@@ -94,11 +106,11 @@ internal class MobileResponseTest {
         val duplicate = decode(write, "$snapshot,$receipt", "duplicate", "jwt_expired")
         assertEquals("duplicate", duplicate.outcome)
         assertEquals("jwt_expired", duplicate.warning)
-        assertEquals(4L, duplicate.data?.version("tokenVersion"))
-        assertEquals(4294967297L, duplicate.data?.version("stateSeq"))
+        assertEquals(4L, duplicate.current.tokenVersion)
+        assertEquals(4294967297L, duplicate.current.stateSeq)
         assertTrue(decode(probe, snapshot, "unchanged").success)
         assertTrue(decode(probe, "$snapshot,${receipt.replace("applied", "noop")}", "unchanged").success)
-        val noKey = MobileRequest(env, Operation.STATE, credential, MobileBodies.state(device))
+        val noKey = MobileRequest(env, MobilePayload.state(device), credential)
         assertTrue(decode(noKey, "$snapshot,$receipt").ambiguous)
         assertTrue(decode(noKey, snapshot).success)
     }
@@ -113,8 +125,8 @@ internal class MobileResponseTest {
         val applied = response("applied", "null")
         assertTrue(applied.success)
         assertNull(applied.warning)
-        assertNull(applied.data?.text("intentRequestId"))
-        assertNull(applied.data?.text("linkRequestId"))
+        assertNull(applied.current.intentRequestId)
+        assertNull(applied.current.linkRequestId)
         assertTrue(response("warning", "null").ambiguous)
         assertTrue(response("applied", "false").ambiguous)
         assertTrue(decode(write, """$snapshot,"requestId":null,"outcome":"applied"""").ambiguous)
@@ -153,7 +165,7 @@ internal class MobileResponseTest {
 
     @Test
     fun `wipe has a boolean revocation instead of a snapshot`() {
-        val wipe = MobileRequest(env, Operation.WIPE, credential, idempotencyKey = key)
+        val wipe = MobileRequest(env, MobilePayload.wipe(0), credential, idempotencyKey = key)
         assertTrue(decode(wipe, """"revoked":true""").success)
         assertTrue(decode(wipe, """"revoked":true""", "duplicate").success)
         assertTrue(decode(wipe, """"revoked":true""", "unchanged").ambiguous)
@@ -165,8 +177,11 @@ internal class MobileResponseTest {
     @Test
     fun `full subscriptions bind to the requested topic and ignore additive fields`() {
         val data = """"topicId":"$topic","consentStatus":"subscribed","source":"explicit","consentVersion":"opaque""""
-        for (operation in listOf(Operation.GUEST_READ, Operation.GUEST_UPDATE, Operation.PROFILE_READ, Operation.PROFILE_UPDATE)) {
-            val request = MobileRequest(env, operation, body = """{"topicId":"$topic"}""")
+        for (payload in listOf(
+            MobilePayload.guestRead(device, 0, topic), MobilePayload.guestUpdate(device, 0, topic, "v", Status.SUBSCRIBED),
+            MobilePayload.profileRead("P", topic), MobilePayload.profileUpdate("P", topic, "v", Status.SUBSCRIBED),
+        )) {
+            val request = MobileRequest(env, payload, credential.takeUnless { payload.operation.profile })
             assertTrue(decode(request, data).success)
             assertTrue(decode(request, """$data,"extra":[]""", "unchanged").success)
             assertTrue(decode(request, data, "accepted").ambiguous)
@@ -179,13 +194,13 @@ internal class MobileResponseTest {
 
     @Test
     fun `profile accepted responses are specific to preparation or unverified update`() {
-        val update = MobileRequest(env, Operation.PROFILE_UPDATE, body = MobileBodies.profileUpdate("P", topic, "v", "subscribed"))
-        val prepare = MobileRequest(env, Operation.PROFILE_READ, body = MobileBodies.profileRead("P", topic, true))
-        val full = MobileRequest(env, Operation.PROFILE_READ, body = MobileBodies.profileRead("P", topic))
+        val update = MobileRequest(env, MobilePayload.profileUpdate("P", topic, "v", Status.SUBSCRIBED))
+        val prepare = MobileRequest(env, MobilePayload.profileRead("P", topic, true))
+        val full = MobileRequest(env, MobilePayload.profileRead("P", topic))
         val version = """"consentVersion":"opaque""""
         assertTrue(decode(prepare, version, "accepted").success)
         assertTrue(decode(prepare, """$version,"extra":1""", "accepted").success)
-        assertTrue(decode(update, """"extra":1""", "accepted").data!!.isEmpty())
+        assertEquals(MobileSuccess.Accepted, decode(update, """"extra":1""", "accepted").data)
         assertTrue(decode(prepare, "", "accepted").ambiguous)
         assertTrue(decode(full, version, "accepted").ambiguous)
         assertTrue(decode(update, version, "accepted").ambiguous)

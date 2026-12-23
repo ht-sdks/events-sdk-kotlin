@@ -1,6 +1,8 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.core.Analytics
+import com.hightouch.analytics.kotlin.push.internal.mobile.MAX_VERSION
+import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus as Status
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlinx.coroutines.CoroutineStart
@@ -100,22 +102,19 @@ internal class MobileApiClientTest {
 
     private fun request(operation: Operation, env: MobileEnvironment = environment): MobileRequest {
         val body = when (operation) {
-            Operation.REGISTER -> MobileBodies.register(device, token, metadata, startLinkIntent = true)
-            Operation.TOKEN -> MobileBodies.token(device, token, version, metadata)
-            Operation.STATE -> MobileBodies.state(device, key)
-            Operation.LINK_INTENT -> MobileBodies.linkIntent(device, version)
-            Operation.LINK -> MobileBodies.link(device, version, intent, " É\" ")
-            Operation.UNLINK, Operation.WIPE -> null
-            Operation.GUEST_READ -> MobileBodies.guestRead(device, version, topic)
-            Operation.GUEST_UPDATE -> MobileBodies.guestUpdate(device, version, topic, "v1", "subscribed")
-            Operation.PROFILE_READ -> MobileBodies.profileRead("P", topic, true)
-            Operation.PROFILE_UPDATE -> MobileBodies.profileUpdate("P", topic, "opaque", "unsubscribed")
+            Operation.REGISTER -> MobilePayload.register(device, token, metadata, startLinkIntent = true)
+            Operation.TOKEN -> MobilePayload.token(device, token, version, metadata)
+            Operation.STATE -> MobilePayload.state(device, key)
+            Operation.LINK_INTENT -> MobilePayload.linkIntent(device, version)
+            Operation.LINK -> MobilePayload.link(device, version, intent, " É\" ")
+            Operation.UNLINK -> MobilePayload.unlink(version, intent)
+            Operation.WIPE -> MobilePayload.wipe(version)
+            Operation.GUEST_READ -> MobilePayload.guestRead(device, version, topic)
+            Operation.GUEST_UPDATE -> MobilePayload.guestUpdate(device, version, topic, "v1", Status.SUBSCRIBED)
+            Operation.PROFILE_READ -> MobilePayload.profileRead("P", topic, true)
+            Operation.PROFILE_UPDATE -> MobilePayload.profileUpdate("P", topic, "opaque", Status.UNSUBSCRIBED)
         }
-        return MobileRequest(
-            env, operation, credential, body, jwt,
-            cancelIntent = intent.takeIf { operation == Operation.UNLINK },
-            idempotencyKey = key, linkVersion = version,
-        )
+        return MobileRequest(env, body, credential, jwt, idempotencyKey = key)
     }
 
     private fun take(): RecordedRequest = checkNotNull(server.takeRequest(5, SECONDS))
@@ -185,9 +184,9 @@ internal class MobileApiClientTest {
 
     @Test
     fun `optional fields are omitted and key and body survive connection recovery`() = runBlocking {
-        assertEquals("""{"deviceId":"$device","token":"$token","platform":"android"}""", MobileBodies.register(device, token))
-        assertEquals("""{"deviceId":"$device"}""", MobileBodies.state(device))
-        assertEquals("""{"profileId":"P","topicId":"$topic"}""", MobileBodies.profileRead("P", topic))
+        assertEquals("""{"deviceId":"$device","token":"$token","platform":"android"}""", MobilePayload.register(device, token).body)
+        assertEquals("""{"deviceId":"$device"}""", MobilePayload.state(device).body)
+        assertEquals("""{"profileId":"P","topicId":"$topic"}""", MobilePayload.profileRead("P", topic).body)
         val update = request(Operation.TOKEN)
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         server.enqueue(MockResponse().setResponseCode(409).setBody("""{"code":"stale_token"}"""))
@@ -200,32 +199,43 @@ internal class MobileApiClientTest {
     }
 
     @Test
+    fun `identifier budgets use the actual escaped link and profile schemas`() {
+        for (build in listOf<(String) -> MobilePayload>(
+            { MobilePayload.link(device, MAX_VERSION, intent, it) },
+            { MobilePayload.profileRead(it, topic) },
+        )) {
+            val escaped = "é\""
+            val exact = escaped + "x".repeat(16384 - build(escaped).body!!.toByteArray().size)
+            assertEquals(16384, build(exact).body!!.toByteArray().size)
+            assertThrows(IllegalArgumentException::class.java) { build(exact + "x") }
+        }
+    }
+
+    @Test
     fun `16 KiB counts encoded bytes and invalid requests never reach transport`() = runBlocking {
-        fun body(value: String) = MobileBodies.profileUpdate("P", topic, value, "subscribed")
+        fun body(value: String) = MobilePayload.profileUpdate("P", topic, value, Status.SUBSCRIBED)
         val size = 16 * 1024
-        val version = "é" + "x".repeat(size - body("é").toByteArray().size)
+        val version = "é" + "x".repeat(size - body("é").body!!.toByteArray().size)
         val exact = body(version)
-        assertEquals(size, exact.toByteArray().size)
+        assertEquals(size, exact.body!!.toByteArray().size)
         assertThrows(IllegalArgumentException::class.java) { body(version + "x") }
-        assertThrows(IllegalArgumentException::class.java) { MobileBodies.register(device, "a b") }
-        assertThrows(IllegalArgumentException::class.java) { MobileBodies.state(device.uppercase()) }
-        assertThrows(IllegalArgumentException::class.java) { MobileBodies.linkIntent(device, MAX_VERSION + 1) }
-        assertThrows(IllegalArgumentException::class.java) { MobileBodies.guestRead(device, -1, topic) }
+        assertThrows(IllegalArgumentException::class.java) { MobilePayload.register(device, "a b") }
+        assertThrows(IllegalArgumentException::class.java) { MobilePayload.state(device.uppercase()) }
+        assertThrows(IllegalArgumentException::class.java) { MobilePayload.linkIntent(device, MAX_VERSION + 1) }
+        assertThrows(IllegalArgumentException::class.java) { MobilePayload.guestRead(device, -1, topic) }
         for (invalid in listOf(
-            MobileRequest(environment, Operation.PROFILE_UPDATE, body = "$exact "),
-            MobileRequest(environment, Operation.PROFILE_READ, body = MobileBodies.state(device)),
-            MobileRequest(environment, Operation.PROFILE_READ, body = MobileBodies.profileRead("P", topic), jwt = "bad"),
-            MobileRequest(environment, Operation.STATE, credential, MobileBodies.state(topic)),
-            MobileRequest(environment, Operation.STATE, credential, "not-json"),
-            MobileRequest(environment, Operation.TOKEN, credential, MobileBodies.token(device, token, 1)),
-            MobileRequest(environment, Operation.WIPE, credential, "{}", idempotencyKey = key, linkVersion = 0),
-            MobileRequest(environment, Operation.WIPE, credential, cancelIntent = intent, idempotencyKey = key, linkVersion = 0),
+            MobileRequest(environment, MobilePayload.state(device)),
+            MobileRequest(environment, MobilePayload.profileRead("P", topic), jwt = "bad"),
+            MobileRequest(environment, MobilePayload.state(topic), credential),
+            MobileRequest(environment, MobilePayload.token(device, token, 1), credential),
+            MobileRequest(environment, MobilePayload.wipe(-1), credential, idempotencyKey = key),
+            MobileRequest(environment, MobilePayload.unlink(0, "bad"), credential, idempotencyKey = key),
             request(Operation.TOKEN, MobileEnvironment(app, environment.baseUrl + "?query")),
             request(Operation.TOKEN, MobileEnvironment(app, environment.baseUrl.replace("https:", "http:"))),
         )) assertEquals("invalid_request", api.send(invalid).code)
         assertEquals(0, server.requestCount)
         server.enqueue(MockResponse().setResponseCode(429))
-        assertEquals(429, api.send(MobileRequest(environment, Operation.PROFILE_UPDATE, body = exact)).status)
+        assertEquals(429, api.send(MobileRequest(environment, exact)).status)
         assertEquals(size.toLong(), take().bodySize)
     }
 

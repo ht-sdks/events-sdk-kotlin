@@ -60,8 +60,8 @@ class KeystoreInstallationStoreTest {
         assertNull(keys().getKey(alias, null).encoded)
         for (file in root.walk().filter { it.isFile }) {
             val text = file.readBytes().toString(Charsets.ISO_8859_1)
-            assertFalse(text.contains(credential.secret.toString(Charsets.ISO_8859_1)))
-            assertFalse(text.contains(Base64Url.encode(credential.secret)))
+            assertFalse(text.contains(Base64Url.decode(credential.secretHeader())!!.toString(Charsets.ISO_8859_1)))
+            assertFalse(text.contains(credential.secretHeader()))
             assertFalse(text.contains(credential.deviceId))
         }
         val restarted = KeystoreInstallationStore(files, key) { true }

@@ -15,10 +15,19 @@ class InstallationCredentialTest {
     private val original = InstallationCredential.mint(id, "generation", 42)
 
     @Test
+    fun changingInputBytesCannotChangeAnIssuedCredential() {
+        val input = ByteArray(32) { it.toByte() }
+        val expected = Base64Url.encode(input)
+        val credential = InstallationCredential(id, input, "generation", 42)
+        input.fill(0)
+        assertEquals(expected, credential.secretHeader())
+    }
+
+    @Test
     fun freshCanonicalSecretRoundTripsWithoutLeakingThroughToString() {
-        assertEquals(32, original.secret.size)
-        assertFalse(original.secret.contentEquals(InstallationCredential.mint(id, "generation", 42).secret))
-        val encoded = Base64Url.encode(original.secret)
+        assertEquals(32, Base64Url.decode(original.secretHeader())!!.size)
+        assertFalse(original.sameSecret(InstallationCredential.mint(id, "generation", 42)))
+        val encoded = original.secretHeader()
         assertEquals(43, encoded.length)
         val result = InstallationCredential.parse(original.plaintext()) as CredentialResult.Found
         assertTrue(result.credential.matches(original))
@@ -31,7 +40,7 @@ class InstallationCredentialTest {
     @Test
     fun invalidPlaintextIsLost() {
         val text = original.plaintext().decodeToString()
-        val encoded = Base64Url.encode(original.secret)
+        val encoded = original.secretHeader()
         for (invalid in listOf(
             "{}", text.dropLast(1), text.replace(id, id.uppercase()),
             text.replace("-4b41-", "-1b41-"), text.replace("-98ea-", "-f8ea-"),

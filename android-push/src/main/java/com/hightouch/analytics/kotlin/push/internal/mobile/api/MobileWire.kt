@@ -1,6 +1,12 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
+import com.hightouch.analytics.kotlin.push.HightouchPushSubscription.Source
+import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus as Status
+import com.hightouch.analytics.kotlin.push.internal.mobile.LinkPayload
+import com.hightouch.analytics.kotlin.push.internal.mobile.MAX_REQUEST_BYTES
+import com.hightouch.analytics.kotlin.push.internal.mobile.MAX_VERSION
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
+import com.hightouch.analytics.kotlin.push.internal.mobile.ProfileReadPayload
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlinx.serialization.json.Json
@@ -40,20 +46,17 @@ internal enum class Operation(val method: String, val path: String, val requires
 /** Never persist the assembled request: it holds live credentials. */
 internal class MobileRequest(
     val environment: MobileEnvironment,
-    val operation: Operation,
+    val payload: MobilePayload,
     val credential: InstallationCredential? = null,
-    val body: String? = null,
     val jwt: String? = null,
-    val cancelIntent: String? = null,
     val idempotencyKey: String? = null,
-    val linkVersion: Long? = null,
 ) {
+    val operation get() = payload.operation
+    val body get() = payload.body
+    val linkVersion get() = payload.linkVersion
+    val cancelIntent get() = payload.cancelIntent
     override fun toString(): String = "MobileRequest($operation)"
 }
-
-internal const val MAX_VERSION = 9_007_199_254_740_991L
-private const val MAX_REQUEST_BYTES = 16 * 1024
-private val consentStatuses = setOf("subscribed", "unsubscribed")
 
 internal fun JsonObject.text(key: String): String? =
     (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -64,108 +67,122 @@ internal fun JsonObject.flag(key: String): Boolean? =
 internal fun JsonObject.version(key: String, min: Long = 0): Long? =
     (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.takeIf { it in min..MAX_VERSION }
 
-internal fun String.isDeviceId(): Boolean = MobileValidation.lowercaseUuid(this) && this[14] == '4' && this[19] in "89ab"
-
 internal fun String.jsonObjectOrNull(): JsonObject? = try {
     Json.parseToJsonElement(this) as? JsonObject
 } catch (_: IllegalArgumentException) {
     null // Serialization errors can contain the original token.
 }
 
-/** Builders define the wire fields. The send boundary checks size and credential scope, not a second schema. */
-internal object MobileBodies {
-    fun register(deviceId: String, token: String, metadata: JsonObject? = null, startLinkIntent: Boolean = false) =
-        device(deviceId) {
-            require(MobileValidation.token(token))
-            put("token", token)
-            put("platform", "android")
-            if (metadata != null) put("metadata", metadata)
-            if (startLinkIntent) put("startLinkIntent", true)
-        }
-
-    fun token(deviceId: String, token: String, expectedTokenVersion: Long, metadata: JsonObject? = null) =
-        device(deviceId) {
-            require(MobileValidation.token(token) && expectedTokenVersion in 0..MAX_VERSION)
-            put("token", token)
-            if (metadata != null) put("metadata", metadata)
-            put("expectedTokenVersion", expectedTokenVersion)
-        }
-
-    fun state(deviceId: String, requestId: String? = null) = device(deviceId) {
-        if (requestId != null) {
-            require(MobileValidation.lowercaseUuid(requestId))
-            put("requestId", requestId)
-        }
+/** Only the route factories can pair a body with its operation and response checks. */
+internal class MobilePayload private constructor(
+    val operation: Operation,
+    val body: String? = null,
+    val deviceId: String? = null,
+    val probeId: String? = null,
+    val topicId: String? = null,
+    val intentOnly: Boolean = false,
+    val linkVersion: Long? = null,
+    val cancelIntent: String? = null,
+) {
+    init {
+        if (body != null) require(body.length <= MAX_REQUEST_BYTES && body.toByteArray().size <= MAX_REQUEST_BYTES)
     }
 
-    fun linkIntent(deviceId: String, expectedLinkVersion: Long) = device(deviceId, expectedLinkVersion) {}
+    companion object {
+        fun unlink(version: Long, cancelIntent: String? = null) =
+            MobilePayload(Operation.UNLINK, linkVersion = version, cancelIntent = cancelIntent)
 
-    fun link(deviceId: String, expectedLinkVersion: Long, intentRequestId: String, userId: String) =
-        device(deviceId, expectedLinkVersion) {
+        fun wipe(version: Long) = MobilePayload(Operation.WIPE, linkVersion = version)
+
+        fun register(deviceId: String, token: String, metadata: JsonObject? = null, startLinkIntent: Boolean = false) =
+            device(Operation.REGISTER, deviceId) {
+                require(MobileValidation.token(token))
+                put("token", token)
+                put("platform", "android")
+                if (metadata != null) put("metadata", metadata)
+                if (startLinkIntent) put("startLinkIntent", true)
+            }
+
+        fun token(deviceId: String, token: String, expectedTokenVersion: Long, metadata: JsonObject? = null) =
+            device(Operation.TOKEN, deviceId) {
+                require(MobileValidation.token(token) && expectedTokenVersion in 0..MAX_VERSION)
+                put("token", token)
+                if (metadata != null) put("metadata", metadata)
+                put("expectedTokenVersion", expectedTokenVersion)
+            }
+
+        fun state(deviceId: String, requestId: String? = null) = device(Operation.STATE, deviceId, probeId = requestId) {
+            if (requestId != null) {
+                require(MobileValidation.lowercaseUuid(requestId))
+                put("requestId", requestId)
+            }
+        }
+
+        fun linkIntent(deviceId: String, expectedLinkVersion: Long) = device(Operation.LINK_INTENT, deviceId, expectedLinkVersion) {}
+
+        fun link(deviceId: String, expectedLinkVersion: Long, intentRequestId: String, userId: String): MobilePayload {
+            require(MobileValidation.deviceId(deviceId) && expectedLinkVersion in 0..MAX_VERSION)
             require(MobileValidation.lowercaseUuid(intentRequestId) && MobileValidation.userId(userId))
-            put("intentRequestId", intentRequestId)
-            put("userId", userId)
+            val body = Json.encodeToString(LinkPayload(deviceId, expectedLinkVersion, intentRequestId, userId))
+            return MobilePayload(Operation.LINK, body, deviceId)
         }
 
-    fun guestRead(deviceId: String, expectedLinkVersion: Long, topicId: String) =
-        device(deviceId, expectedLinkVersion) { topic(topicId) }
+        fun guestRead(deviceId: String, expectedLinkVersion: Long, topicId: String) =
+            device(Operation.GUEST_READ, deviceId, expectedLinkVersion, topicId) { topic(topicId) }
 
-    fun guestUpdate(
-        deviceId: String,
-        expectedLinkVersion: Long,
-        topicId: String,
-        expectedConsentVersion: String,
-        consentStatus: String,
-    ) = device(deviceId, expectedLinkVersion) {
-        topic(topicId)
-        choice(expectedConsentVersion, consentStatus)
-    }
-
-    fun profileRead(profileId: String, topicId: String, intentOnly: Boolean = false) = profile(profileId, topicId) {
-        if (intentOnly) put("intentOnly", true)
-    }
-
-    fun profileUpdate(profileId: String, topicId: String, expectedConsentVersion: String, consentStatus: String) =
-        profile(profileId, topicId) { choice(expectedConsentVersion, consentStatus) }
-
-    private fun device(id: String, version: Long? = null, fields: JsonObjectBuilder.() -> Unit) = buildJsonObject {
-        require(id.isDeviceId())
-        put("deviceId", id)
-        if (version != null) {
-            require(version in 0..MAX_VERSION)
-            put("expectedLinkVersion", version)
+        fun guestUpdate(
+            deviceId: String,
+            expectedLinkVersion: Long,
+            topicId: String,
+            expectedConsentVersion: String,
+            consentStatus: Status,
+        ) = device(Operation.GUEST_UPDATE, deviceId, expectedLinkVersion, topicId) {
+            topic(topicId)
+            choice(expectedConsentVersion, consentStatus)
         }
-        fields()
-    }.toString().checkedSize()
 
-    private fun profile(id: String, topicId: String, fields: JsonObjectBuilder.() -> Unit) = buildJsonObject {
-        require(MobileValidation.pkid(id))
-        put("profileId", id)
-        topic(topicId)
-        fields()
-    }.toString().checkedSize()
+        fun profileRead(profileId: String, topicId: String, intentOnly: Boolean = false): MobilePayload {
+            require(MobileValidation.pkid(profileId) && MobileValidation.topicId(topicId))
+            val body = Json.encodeToString(ProfileReadPayload(profileId, topicId, intentOnly))
+            return MobilePayload(Operation.PROFILE_READ, body, topicId = topicId, intentOnly = intentOnly)
+        }
 
-    private fun JsonObjectBuilder.topic(id: String) {
-        require(MobileValidation.topicId(id))
-        put("topicId", id)
-    }
+        fun profileUpdate(profileId: String, topicId: String, expectedConsentVersion: String, consentStatus: Status): MobilePayload {
+            val body = buildJsonObject {
+                require(MobileValidation.pkid(profileId))
+                put("profileId", profileId)
+                topic(topicId)
+                choice(expectedConsentVersion, consentStatus)
+            }
+            return MobilePayload(Operation.PROFILE_UPDATE, body.toString(), topicId = topicId)
+        }
 
-    private fun JsonObjectBuilder.choice(version: String, status: String) {
-        require(version.isNotEmpty() && status in consentStatuses)
-        put("expectedConsentVersion", version)
-        put("consentStatus", status)
-    }
+        private fun device(
+            op: Operation, id: String, version: Long? = null, topicId: String? = null,
+            probeId: String? = null, fields: JsonObjectBuilder.() -> Unit,
+        ) = MobilePayload(op, buildJsonObject {
+            require(MobileValidation.deviceId(id))
+            put("deviceId", id)
+            if (version != null) {
+                require(version in 0..MAX_VERSION)
+                put("expectedLinkVersion", version)
+            }
+            fields()
+        }.toString(), id, probeId, topicId)
 
-    private fun String.checkedSize() = apply {
-        require(length <= MAX_REQUEST_BYTES && toByteArray().size <= MAX_REQUEST_BYTES)
-    }
+        private fun JsonObjectBuilder.topic(id: String) {
+            require(MobileValidation.topicId(id))
+            put("topicId", id)
+        }
 
-    fun parse(operation: Operation, body: String): JsonObject {
-        require(operation.method != "DELETE")
-        val fields = requireNotNull(body.checkedSize().jsonObjectOrNull())
-        if (operation.profile) require("deviceId" !in fields && fields.text("profileId") != null)
-        else require("profileId" !in fields && fields.text("deviceId") != null)
-        return fields
+        private fun JsonObjectBuilder.choice(version: String, status: Status) {
+            require(version.isNotEmpty())
+            put("expectedConsentVersion", version)
+            put("consentStatus", when (status) {
+                Status.SUBSCRIBED -> "subscribed"
+                Status.UNSUBSCRIBED -> "unsubscribed"
+            })
+        }
     }
 }
 
@@ -173,7 +190,7 @@ internal object MobileBodies {
 internal class MobileResponse(
     val status: Int,
     code: String? = null,
-    val data: JsonObject? = null,
+    val data: MobileSuccess? = null,
     val retryAfterSeconds: Long? = null,
     val outcome: String? = null,
     val warning: String? = null,
@@ -228,52 +245,82 @@ internal class MobileResponse(
             if ((envelope.hasValue("warning") || outcome == "warning") && warning !in warnings) return invalid
 
             val result = when (request.operation) {
-                Operation.WIPE -> data.takeIf { outcome in setOf("applied", "duplicate") && it.flag("revoked") == true }
+                Operation.WIPE -> MobileSuccess.Revoked.takeIf {
+                    outcome in setOf("applied", "duplicate") && data.flag("revoked") == true
+                }
                 Operation.GUEST_READ, Operation.GUEST_UPDATE, Operation.PROFILE_READ, Operation.PROFILE_UPDATE ->
                     consent(request, outcome, data)
-                else -> data.takeIf { validSnapshot(request, outcome, it) }
+                else -> snapshot(request, outcome, data)
             } ?: return invalid
             return MobileResponse(200, data = result, outcome = outcome, warning = warning)
         }
 
         private fun JsonObject.hasValue(key: String) = key in this && this[key] !is JsonNull
 
-        private fun validSnapshot(request: MobileRequest, outcome: String, data: JsonObject): Boolean {
-            if (outcome !in setOf("applied", "duplicate", "unchanged", "warning")) return false
-            val credential = request.credential ?: return false
-            if (data.text("deviceId") != credential.deviceId ||
-                data.text("linkState") !in setOf("guest", "link_pending", "linked") ||
-                data.text("providerStatus") !in setOf("active", "unregistered", "invalid") ||
-                data.version("linkVersion") == null || data.version("tokenVersion", 1) == null ||
-                data.version("stateSeq", 1) == null || data.flag("linkVerified") == null
-            ) return false
-            for (id in listOf("intentRequestId", "linkRequestId")) {
-                if (data.hasValue(id) && !MobileValidation.lowercaseUuid(data.text(id) ?: return false)) return false
+        private fun snapshot(request: MobileRequest, outcome: String, data: JsonObject): MobileSuccess.Device? {
+            if (outcome !in setOf("applied", "duplicate", "unchanged", "warning")) return null
+            val id = request.credential?.deviceId ?: return null
+            if (data.text("deviceId") != id) return null
+            for (key in listOf("intentRequestId", "linkRequestId")) {
+                if (data.hasValue(key) && !MobileValidation.lowercaseUuid(data.text(key) ?: return null)) return null
             }
+            val snapshot = Snapshot(
+                LinkStatus.entries.firstOrNull { it.wire == data.text("linkState") } ?: return null,
+                data.version("linkVersion") ?: return null,
+                data.version("tokenVersion", 1) ?: return null,
+                data.version("stateSeq", 1) ?: return null,
+                ProviderStatus.entries.firstOrNull { it.wire == data.text("providerStatus") } ?: return null,
+                data.flag("linkVerified") ?: return null,
+                data.text("intentRequestId"), data.text("linkRequestId"),
+            )
             // Only the nested pair proves a mutation. The snapshot may already reflect later writes.
-            val expected = if (request.operation == Operation.STATE) {
-                if (!data.hasValue("requestId") && !data.hasValue("outcome")) return true
-                request.body?.jsonObjectOrNull()?.text("requestId")
-            } else request.idempotencyKey
-            return expected != null && data.text("requestId") == expected && data.text("outcome") in setOf("applied", "noop")
+            val probe = request.operation == Operation.STATE
+            if (probe && !data.hasValue("requestId") && !data.hasValue("outcome")) {
+                return MobileSuccess.Device(id, snapshot)
+            }
+            val expected = (if (probe) request.payload.probeId else request.idempotencyKey) ?: return null
+            if (data.text("requestId") != expected) return null
+            val applied = when (data.text("outcome")) {
+                "applied" -> true
+                "noop" -> false
+                else -> return null
+            }
+            return MobileSuccess.Device(id, snapshot, Receipt(expected, applied))
         }
 
-        private fun consent(request: MobileRequest, outcome: String, data: JsonObject): JsonObject? {
-            val fields = request.body?.jsonObjectOrNull() ?: return null
-            val prepare = request.operation == Operation.PROFILE_READ && fields.flag("intentOnly") == true
+        private fun consent(request: MobileRequest, outcome: String, data: JsonObject): MobileSuccess? {
+            val prepare = request.payload.intentOnly
+            val version = data.text("consentVersion")?.takeIf { it.isNotEmpty() }
             if (outcome == "accepted") {
                 // Blind profile writes never return a subscription. Ignore additive fields, not a mixed shape.
                 if (data.hasValue("topicId") || data.hasValue("source") || data.hasValue("consentStatus")) return null
-                if (request.operation == Operation.PROFILE_UPDATE && !data.hasValue("consentVersion")) return JsonObject(emptyMap())
-                return data.takeIf { prepare && !it.text("consentVersion").isNullOrEmpty() }
+                if (request.operation == Operation.PROFILE_UPDATE && !data.hasValue("consentVersion")) {
+                    return MobileSuccess.Accepted
+                }
+                return if (prepare && version != null) MobileSuccess.Prepared(version) else null
             }
-            val topic = fields.text("topicId") ?: return null
-            return data.takeIf {
-                !prepare && outcome in setOf("applied", "unchanged") && it.text("topicId") == topic &&
-                    !it.text("consentVersion").isNullOrEmpty() && it.text("consentStatus") in consentStatuses &&
-                    it.text("source") in setOf("default", "explicit")
+            if (prepare || version == null || outcome !in setOf("applied", "unchanged")) return null
+            val topic = data.text("topicId") ?: return null
+            if (topic != request.payload.topicId) return null
+            val status = when (data.text("consentStatus")) {
+                "subscribed" -> Status.SUBSCRIBED
+                "unsubscribed" -> Status.UNSUBSCRIBED
+                else -> return null
             }
+            val source = when (data.text("source")) {
+                "default" -> Source.DEFAULT
+                "explicit" -> Source.EXPLICIT
+                else -> return null
+            }
+            return MobileSuccess.Subscription(topic, status, source, version)
         }
+    }
+}
+
+private val retryDate by lazy {
+    SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("GMT")
+        isLenient = false
     }
 }
 
@@ -285,12 +332,8 @@ internal fun parseRetryAfter(header: String?, nowMillis: Long = System.currentTi
     if (value.all { it in '0'..'9' }) {
         return value.toLongOrNull()?.coerceAtMost(MAX_RETRY_SECONDS) ?: MAX_RETRY_SECONDS
     }
-    val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("GMT")
-        isLenient = false
-    }
     val position = ParsePosition(0)
-    val date = format.parse(value, position) ?: return null
+    val date = synchronized(retryDate) { retryDate.parse(value, position) } ?: return null
     if (position.index != value.length) return null
     val delay = (date.time - nowMillis).coerceIn(0, MAX_RETRY_SECONDS * 1000)
     return (delay + 999) / 1000

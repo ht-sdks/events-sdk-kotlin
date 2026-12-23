@@ -37,20 +37,29 @@ internal sealed class CredentialResult {
 
 internal class InstallationCredential(
     val deviceId: String,
-    val secret: ByteArray,
+    secret: ByteArray,
     val generation: String,
     val createdAt: Long,
 ) {
+    private val secret = secret.copyOf()
+
+    init {
+        require(secret.size == SECRET_SIZE)
+    }
+
+    fun secretHeader() = Base64Url.encode(secret)
+    fun sameSecret(other: InstallationCredential) = secret.contentEquals(other.secret)
+
     override fun toString() = "InstallationCredential(redacted)"
 
     fun matches(other: InstallationCredential) =
         deviceId == other.deviceId && generation == other.generation &&
-            createdAt == other.createdAt && secret.contentEquals(other.secret)
+            createdAt == other.createdAt && sameSecret(other)
 
     @Serializable
     private class Plaintext(val v: Int, val deviceId: String, val secret: String, val generation: String, val createdAt: Long)
 
-    fun plaintext() = Json.encodeToString(Plaintext(1, deviceId, Base64Url.encode(secret), generation, createdAt))
+    fun plaintext() = Json.encodeToString(Plaintext(1, deviceId, secretHeader(), generation, createdAt))
         .encodeToByteArray()
 
     companion object {
@@ -62,9 +71,9 @@ internal class InstallationCredential(
         fun parse(plaintext: ByteArray): CredentialResult = try {
             val value = Json.decodeFromString<Plaintext>(plaintext.decodeToString(throwOnInvalidSequence = true))
             val id = value.deviceId
-            require(value.v == 1 && MobileValidation.lowercaseUuid(id) && id[14] == '4' && id[19] in "89ab")
+            require(value.v == 1 && MobileValidation.deviceId(id))
             val secret = requireNotNull(Base64Url.decode(value.secret))
-            require(secret.size == SECRET_SIZE && value.generation.isNotBlank())
+            require(value.generation.isNotBlank())
             CredentialResult.Found(InstallationCredential(id, secret, value.generation, value.createdAt))
         } catch (_: Exception) {
             CredentialResult.Lost

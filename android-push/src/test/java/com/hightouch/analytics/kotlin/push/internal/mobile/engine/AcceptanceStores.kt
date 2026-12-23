@@ -1,6 +1,5 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.engine
 
-import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.CredentialResult
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationStore
@@ -115,7 +114,7 @@ internal class AcceptanceInstallations(
     override fun write(credential: InstallationCredential): Boolean {
         if (files.read(path) != ReadResult.Missing || unavailable != null) return false
         files.cuts.step("generate key") {
-            files.secrets += Base64Url.encode(credential.secret)
+            files.secrets += credential.secretHeader()
             alias = credential
         }
         val result = files.replace(path, credential.deviceId.encodeToByteArray())

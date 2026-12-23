@@ -1,7 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.api
 
 import com.hightouch.analytics.kotlin.core.Analytics
-import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
+import com.hightouch.analytics.kotlin.push.internal.mobile.MAX_VERSION
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -83,8 +83,8 @@ internal class MobileApiClient(
             .header("X-Hightouch-App-Id", appId)
         if (!operation.profile) {
             val installation = requireNotNull(credential)
-            require(installation.deviceId.isDeviceId() && installation.secret.size == 32)
-            builder.header("X-Hightouch-Device-Secret", Base64Url.encode(installation.secret))
+            require(MobileValidation.deviceId(installation.deviceId))
+            builder.header("X-Hightouch-Device-Secret", installation.secretHeader())
         }
         if (operation.requiresKey) {
             val key = requireNotNull(idempotencyKey)
@@ -95,7 +95,8 @@ internal class MobileApiClient(
             require(MobileValidation.jwt(jwt))
             builder.header("Authorization", "Bearer $jwt")
         }
-        require(cancelIntent == null || operation == Operation.UNLINK)
+        val cancelIntent = payload.cancelIntent
+        val linkVersion = payload.linkVersion
         if (operation.method == "DELETE") {
             require(body == null && linkVersion != null && linkVersion in 0..MAX_VERSION)
             builder.header("X-Hightouch-Device-Id", requireNotNull(credential).deviceId)
@@ -107,11 +108,10 @@ internal class MobileApiClient(
             // OkHttp's no-argument delete() adds an empty body.
             return builder.method("DELETE", null).build()
         }
-        val fields = MobileBodies.parse(operation, requireNotNull(body))
-        if (!operation.profile) require(fields.text("deviceId") == credential?.deviceId)
+        if (!operation.profile) require(payload.deviceId == credential?.deviceId)
         // All other writes carry idempotency keys. A lost consent reply must stay indeterminate.
         val oneShot = operation == Operation.GUEST_UPDATE || operation == Operation.PROFILE_UPDATE
-        return builder.method(operation.method, JsonBody(body.toByteArray(), oneShot)).build()
+        return builder.method(operation.method, JsonBody(requireNotNull(body).toByteArray(), oneShot)).build()
     }
 
     companion object {
