@@ -35,9 +35,10 @@ internal object SdkInitializer {
      */
     @OptIn(InternalHightouchApi::class)
     fun initialize(context: Context, prefs: AppPreferences): Boolean {
-        val writeKey = prefs.effectiveWriteKey
-        val appId = prefs.effectiveAppId
-        val apiHost = prefs.effectiveApiHost.takeIf { it.isNotBlank() }
+        val settings = prefs.load()
+        val writeKey = settings.writeKey
+        val appId = settings.appId
+        val apiHost = settings.apiHost.takeIf { it.isNotBlank() }
 
         if (writeKey.isBlank() || appId.isBlank()) {
             Log.w(TAG, "writeKey and appId required; falling back to placeholder screen.")
@@ -45,15 +46,15 @@ internal object SdkInitializer {
         }
 
         val appContext = context.applicationContext
-        val region = prefs.mobileRegion.takeIf { it.isNotBlank() }?.let { HightouchMobileRegion.fromRawValue(it) }
-        jwtEndpoint = if (region == null) null else JwtEndpoint.parse(prefs.jwtUrl)?.let { JwtEndpoint(it, appId) }
+        val region = settings.mobileRegion.takeIf { it.isNotBlank() }?.let { HightouchMobileRegion.fromRawValue(it) }
+        jwtEndpoint = if (region == null) null else JwtEndpoint.parse(settings.jwtUrl)?.let { JwtEndpoint(it, appId) }
         val messages = HightouchMessagesConfig.Builder()
             .setListener(SampleMessagesListener)
-            .setMessagesHost(prefs.messagesHost.takeIf { it.isNotBlank() })
+            .setMessagesHost(settings.messagesHost.takeIf { it.isNotBlank() })
             .build()
         val config = HightouchPushConfig.Builder(appId)
             .setMobileRegion(region)
-            .setMobileBaseUrlOverride(prefs.mobileBaseUrl.takeIf { it.isNotBlank() })
+            .setMobileBaseUrlOverride(settings.mobileBaseUrl.takeIf { it.isNotBlank() })
             .setAuthHandler(jwtEndpoint?.authHandler)
             .setUrlHandler(SampleUrlHandler)
             .setCustomActionHandler(SampleCustomActionHandler)

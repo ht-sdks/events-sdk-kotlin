@@ -102,8 +102,9 @@ the current session. A verified link is reused even if the JWT changes.
 
 For recovery after a cold start, pass an application-scoped `HightouchPushAuthHandler`
 to the builder. A previously rejected pending link gets another attempt on startup.
-The SDK holds the handler strongly and calls it on the main thread. For example,
-with your own application coroutine scope and suspending backend client:
+The SDK holds the handler strongly and calls it on the main thread. This example
+uses an application coroutine scope and a suspending backend client that returns
+`null` for denied requests and throws `IOException` for network failures:
 
 ```kotlin
 val authHandler = object : HightouchPushAuthHandler {
@@ -113,7 +114,14 @@ val authHandler = object : HightouchPushAuthHandler {
         callback: HightouchPushJwtCallback,
     ) {
         appScope.launch {
-            val token = runCatching { api.fetchPushJwt(userId) }.getOrNull()
+            val token = try {
+                withTimeoutOrNull(8_000) { api.fetchPushJwt(userId) }
+            } catch (_: IOException) {
+                null
+            } catch (cancelled: CancellationException) {
+                callback.onJwt(null)
+                throw cancelled
+            }
             callback.onJwt(token)
         }
     }
@@ -121,7 +129,11 @@ val authHandler = object : HightouchPushAuthHandler {
 ```
 
 Answer once, from any thread, within 10 seconds. Return `null` if you can't authorize
-that user. The SDK can ask initially, near expiry or after rejection. Supply a new
+that user. The SDK stops waiting at its deadline but doesn't cancel your app's
+request. Use a shorter deadline and a client that cancels the underlying HTTP call
+when its coroutine is cancelled. Don't log tokens, response bodies or parse errors.
+
+The SDK can ask initially, near expiry or after rejection. Supply a new
 token after rejection. Allow for a single refresh and retry, and handle repeated
 notifications. `onAuthenticationFailed` distinguishes `REJECTED` from
 `ACCEPTED_WITH_WARNING` for the specific link, subscription read or update; a warning

@@ -18,49 +18,49 @@ fun SettingsScreen(
     onSaved: () -> Unit,
     onClose: () -> Unit,
 ) {
-    var writeKey by remember { mutableStateOf(prefs.effectiveWriteKey) }
-    var appId by remember { mutableStateOf(prefs.effectiveAppId) }
-    var apiHost by remember { mutableStateOf(prefs.effectiveApiHost) }
-    var region by remember { mutableStateOf(prefs.mobileRegion) }
-    var baseUrl by remember { mutableStateOf(prefs.mobileBaseUrl) }
-    var messagesHost by remember { mutableStateOf(prefs.messagesHost) }
-    var jwtUrl by remember { mutableStateOf(prefs.jwtUrl) }
+    var draft by remember(prefs) { mutableStateOf(prefs.load()) }
 
     SampleScreen("settings", "Settings", if (canClose) onClose else null) {
-        Input("settings.writeKey", "Write key", writeKey, secret = true) { writeKey = it }
-        Input("settings.appId", "Android app ID", appId) { appId = it }
-        Input("settings.apiHost", "Events API host (optional)", apiHost) { apiHost = it }
+        Input("settings.writeKey", "Write key", draft.writeKey, secret = true) {
+            draft = draft.copy(writeKey = it)
+        }
+        Input("settings.appId", "Android app ID", draft.appId) { draft = draft.copy(appId = it) }
+        Input("settings.apiHost", "Events API host (optional)", draft.apiHost) {
+            draft = draft.copy(apiHost = it)
+        }
         Text(
             "For a mobile_api app, use aws-us-east-1 or aws-us-east-2. For a legacy app, " +
                 "leave both Mobile fields blank. Changing environments requests deletion " +
                 "of the previous Mobile installation in the background.",
             Modifier.testTag("settings.mobileHelp"),
         )
-        Input("settings.mobileRegion", "Mobile region", region) { region = it }
-        Input("settings.mobileBaseUrl", "Mobile override (https://host:port/v1/mobile)", baseUrl) { baseUrl = it }
-        Input("settings.messagesHost", "Messages host (host:port)", messagesHost) { messagesHost = it }
-        Input("settings.jwtUrl", "JWT endpoint URL (optional)", jwtUrl) { jwtUrl = it }
+        Input("settings.mobileRegion", "Mobile region", draft.mobileRegion) {
+            draft = draft.copy(mobileRegion = it)
+        }
+        Input("settings.mobileBaseUrl", "Mobile override (https://host:port/v1/mobile)", draft.mobileBaseUrl) {
+            draft = draft.copy(mobileBaseUrl = it)
+        }
+        Input("settings.messagesHost", "Messages host (host:port)", draft.messagesHost) {
+            draft = draft.copy(messagesHost = it)
+        }
+        Input("settings.jwtUrl", "JWT endpoint URL (optional)", draft.jwtUrl) {
+            draft = draft.copy(jwtUrl = it)
+        }
         val error = when {
-            writeKey.isBlank() || appId.isBlank() -> "Enter a write key and Android app ID."
-            baseUrl.isNotBlank() && region.isBlank() -> "Choose a region for the override."
-            jwtUrl.isNotBlank() && JwtEndpoint.parse(jwtUrl) == null ->
+            draft.writeKey.isBlank() || draft.appId.isBlank() -> "Enter a write key and Android app ID."
+            draft.mobileBaseUrl.isNotBlank() && draft.mobileRegion.isBlank() -> "Choose a region for the override."
+            draft.jwtUrl.isNotBlank() && JwtEndpoint.parse(draft.jwtUrl) == null ->
                 "Use an HTTPS endpoint or local HTTP URL without credentials, query or fragment."
             else -> null
         }
         if (error != null) Text(error, Modifier.testTag("settings.error"))
         Action("settings.save", "Save & connect", enabled = error == null) {
-            prefs.save(writeKey, appId, apiHost, region, baseUrl, messagesHost, jwtUrl)
+            prefs.save(draft)
             onSaved()
         }
         Action("settings.reset", "Reset to local.properties") {
             prefs.resetOverrides()
-            writeKey = prefs.effectiveWriteKey
-            appId = prefs.effectiveAppId
-            apiHost = prefs.effectiveApiHost
-            region = prefs.mobileRegion
-            baseUrl = prefs.mobileBaseUrl
-            messagesHost = prefs.messagesHost
-            jwtUrl = prefs.jwtUrl
+            draft = prefs.load()
             onSaved()
         }
     }

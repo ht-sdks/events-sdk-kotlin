@@ -22,7 +22,7 @@ class MyFirebaseService : FirebaseMessagingService() {
         val title = data["title"]
         val body = data["content"]
 
-        MainApplication.analytics.track("Push Notification Received", buildJsonObject {
+        MainApplication.analytics?.track("Push Notification Received", buildJsonObject {
             val campaign = buildJsonObject {
                 put("medium", "Push")
                 put("source", "FCM")

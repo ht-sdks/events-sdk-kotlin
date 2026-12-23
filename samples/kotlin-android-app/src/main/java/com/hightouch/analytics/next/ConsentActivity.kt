@@ -15,15 +15,15 @@ import com.hightouch.analytics.next.plugins.ConsentTracking
  */
 class ConsentActivity : AppCompatActivity() {
 
-    val analytics = MainApplication.analytics
-    val trackFragment = EventFragment(EventType.Track, analytics)
-    val identifyFragment = EventFragment(EventType.Identify, analytics)
-    val screenFragment = EventFragment(EventType.Screen, analytics)
-    val groupFragment = EventFragment(EventType.Group, analytics)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val analytics = MainApplication.analytics ?: return showSetupInstructions()
         setContentView(R.layout.activity_sample)
+
+        val trackFragment = EventFragment(EventType.Track, analytics)
+        val identifyFragment = EventFragment(EventType.Identify, analytics)
+        val screenFragment = EventFragment(EventType.Screen, analytics)
+        val groupFragment = EventFragment(EventType.Group, analytics)
 
         // Add consent tracking plugin
         analytics.add(ConsentTracking)

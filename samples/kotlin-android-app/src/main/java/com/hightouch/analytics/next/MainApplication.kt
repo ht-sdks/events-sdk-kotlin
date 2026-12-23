@@ -15,16 +15,18 @@ import java.net.HttpURLConnection
 
 class MainApplication : Application() {
     companion object {
-        lateinit var analytics: Analytics
+        var analytics: Analytics? = null
+            private set
     }
 
     override fun onCreate() {
         super.onCreate()
+        if (BuildConfig.SEGMENT_WRITE_KEY.isBlank()) return
 
         // Replace it with your key to the encrypted storage
         val secretKey = ByteArray(32) { 1 }
 
-        analytics = Analytics(BuildConfig.SEGMENT_WRITE_KEY, applicationContext) {
+        val client = Analytics(BuildConfig.SEGMENT_WRITE_KEY, applicationContext) {
             this.collectDeviceId = true
             this.trackApplicationLifecycleEvents = true
             this.trackDeepLinks = true
@@ -44,8 +46,8 @@ class MainApplication : Application() {
             }
             this.storageProvider = EncryptedStorageProvider(secretKey)
         }
-        analytics.add(AndroidRecordScreenPlugin())
-        analytics.add(object : Plugin {
+        client.add(AndroidRecordScreenPlugin())
+        client.add(object : Plugin {
             override val type: Plugin.Type = Plugin.Type.Enrichment
             override lateinit var analytics: Analytics
 
@@ -59,7 +61,8 @@ class MainApplication : Application() {
             }
 
         })
-        analytics.add(PushNotificationTracking)
+        client.add(PushNotificationTracking)
+        analytics = client
 
         if (FirebaseApp.getApps(this).isNotEmpty()) {
             FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->

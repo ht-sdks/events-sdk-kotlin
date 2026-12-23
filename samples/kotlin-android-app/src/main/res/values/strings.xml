@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Analytics-Android-Next</string>
+    <string name="write_key_required">To run this demo, rebuild with -PwriteKey=&lt;your Hightouch write key&gt; and reinstall the app.</string>
 </resources>
