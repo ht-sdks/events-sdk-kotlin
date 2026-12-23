@@ -17,6 +17,7 @@ internal data class UpsertOutcome(
     val insertedIds: List<String>,
     val updatedIds: List<String>,
     val removedIds: List<String>,
+    val applied: Boolean = true,
 )
 
 /**
@@ -155,15 +156,21 @@ internal class MessageStore(
      * @param suppressing Ids to drop from [messages] (dismissed messages). Evaluated inside the
      * write lock: a dismissal records its id before queueing its delete, so any id recorded after
      * this read is deleted after this call.
+     * @param isStillCurrent Checked after acquiring the transaction, before even [suppressing]:
+     * that callback can prune the consumption log.
      */
     fun reconcile(
         messages: List<HightouchMessage>,
         owner: MessageOwner,
         maxStoredMessages: Int,
         nowMillis: Long = System.currentTimeMillis(),
+        isStillCurrent: () -> Boolean = { true },
         suppressing: () -> Set<String> = { emptySet() },
     ): UpsertOutcome = synchronized(writeLock) {
         db.inTransaction {
+            if (!isStillCurrent()) {
+                return@inTransaction UpsertOutcome(emptyList(), emptyList(), emptyList(), applied = false)
+            }
             val unexpired = messages.filter { message -> message.expiresAtMillis?.let { it > nowMillis } ?: true }
             val outcome = replaceAllLocked(unexpired, owner, nowMillis, suppressing(), maxStoredMessages)
             pruneExpiredLocked(nowMillis)

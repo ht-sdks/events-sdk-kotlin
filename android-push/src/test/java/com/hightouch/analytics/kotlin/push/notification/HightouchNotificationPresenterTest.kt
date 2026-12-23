@@ -6,17 +6,18 @@ import android.app.NotificationManager
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.core.app.NotificationCompat
+import androidx.core.os.BundleCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
-import androidx.work.WorkManager
 import androidx.work.testing.TestListenableWorkerBuilder
-import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.work.workDataOf
 import com.google.firebase.messaging.RemoteMessage
 import com.hightouch.analytics.kotlin.push.HightouchPush
 import com.hightouch.analytics.kotlin.push.HightouchPushConfig
 import com.hightouch.analytics.kotlin.push.HightouchSilentPushListener
+import com.hightouch.analytics.kotlin.push.internal.DeviceIdPlugin
 import com.hightouch.analytics.kotlin.push.internal.PushPreferences
+import com.hightouch.analytics.kotlin.push.withTestWorkManager
 import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.Configuration
 import io.mockk.every
@@ -190,7 +191,7 @@ class HightouchNotificationPresenterTest {
         assertEquals(listOf("https://x/i.png"), urlsRequested)
         val notification = Shadows.shadowOf(nm).allNotifications.single()
         // BigPictureStyle sets EXTRA_PICTURE under the hood
-        val picture = notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE)
+        val picture = BundleCompat.getParcelable(notification.extras, Notification.EXTRA_PICTURE, Bitmap::class.java)
         assertNotNull(picture)
     }
 
@@ -208,13 +209,12 @@ class HightouchNotificationPresenterTest {
 
         assertTrue(claimed)
         val notification = Shadows.shadowOf(nm).allNotifications.single()
-        val picture = notification.extras.getParcelable<Bitmap>(Notification.EXTRA_PICTURE)
+        val picture = BundleCompat.getParcelable(notification.extras, Notification.EXTRA_PICTURE, Bitmap::class.java)
         assertNull(picture)
     }
 
     @Test
-    fun `handle defers image messages to the worker instead of loading inline`() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    fun `handle defers image messages to the worker instead of loading inline`() = withTestWorkManager(context) { manager ->
         // Non-http scheme so the worker's RichMediaLoader bails instantly (no network in the test);
         // a non-null attachmentUrl is all that's needed to take the worker path.
         val msg = mockMessage(
@@ -229,8 +229,7 @@ class HightouchNotificationPresenterTest {
         val claimed = HightouchNotificationPresenter.handle(context, msg) { error("must not load inline") }
 
         assertTrue(claimed)
-        val work = WorkManager.getInstance(context)
-            .getWorkInfosByTag(HightouchNotificationWorker::class.java.name).get()
+        val work = manager.getWorkInfosByTag(HightouchNotificationWorker::class.java.name).get()
         assertEquals(1, work.size)
     }
 
@@ -302,6 +301,7 @@ class HightouchNotificationPresenterTest {
         HightouchNotificationPresenter.handle(context, msg) { null }
 
         val notification = Shadows.shadowOf(nm).allNotifications.single()
+        @Suppress("DEPRECATION") // Assert the legacy field isn't used to override the channel.
         assertEquals(NotificationCompat.PRIORITY_DEFAULT, notification.priority)
     }
 
@@ -398,6 +398,7 @@ class HightouchNotificationPresenterTest {
 
         HightouchNotificationPresenter.handle(context, msg) { null }
 
+        @Suppress("DEPRECATION") // Check the legacy per-notification sound is left unset.
         assertNull(Shadows.shadowOf(nm).allNotifications.single().sound)
     }
 
@@ -479,8 +480,7 @@ class HightouchNotificationPresenterTest {
     }
 
     @Test
-    fun `silent push with an attachmentUrl skips the worker and delivers to the listener`() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    fun `silent push with an attachmentUrl skips the worker and delivers to the listener`() = withTestWorkManager(context) { manager ->
         val received = mutableListOf<Map<String, String>>()
         reinitializeWithListener { received.add(it) }
         val msg = mockMessage(
@@ -494,8 +494,7 @@ class HightouchNotificationPresenterTest {
 
         assertTrue(HightouchNotificationPresenter.handle(context, msg))
 
-        val work = WorkManager.getInstance(context)
-            .getWorkInfosByTag(HightouchNotificationWorker::class.java.name).get()
+        val work = manager.getWorkInfosByTag(HightouchNotificationWorker::class.java.name).get()
         assertTrue(work.isEmpty())
         assertEquals(listOf(mapOf("k" to "v")), received)
     }
@@ -524,6 +523,7 @@ class HightouchNotificationPresenterTest {
             every { it.configuration } returns configuration
             every { it.userId() } returns null
             every { it.anonymousId() } returns "anon"
+            every { it.find(DeviceIdPlugin::class) } returns null
         }
     }
 }
