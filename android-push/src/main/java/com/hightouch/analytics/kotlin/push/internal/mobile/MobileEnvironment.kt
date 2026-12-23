@@ -1,12 +1,13 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /** The canonical routing values persisted for the lifetime of an installation. */
 @Serializable
 internal class MobileEnvironment(val appId: String, val baseUrl: String) {
-    val key: String
-        get() = MobileHash.sha256("${appId.lowercase()}\n$baseUrl").take(32)
+    @Transient
+    val key: String = MobileHash.sha256("${appId.lowercase()}\n$baseUrl").take(32)
 
     /** Stored values must already be canonical. The store also checks the directory name. */
     fun valid(): Boolean = MobileValidation.lowercaseUuid(appId) && canonicalUrl(baseUrl) == baseUrl
