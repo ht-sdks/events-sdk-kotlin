@@ -1,5 +1,6 @@
 package com.hightouch.analytics.kotlin.push
 
+import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.push.messages.HightouchMessagesConfig
 import java.util.concurrent.TimeUnit
 
@@ -39,6 +40,10 @@ import java.util.concurrent.TimeUnit
  *   has been called, the stored choice wins over this value on every launch.
  * @param messages enables embedded messages when set. Null (the default) leaves the feature off.
  *   See [HightouchMessagesConfig].
+ * @param mobileRegion selects the Mobile API for push registration, linking and consent.
+ *   Null keeps the legacy integration. Changing or removing the region decommissions the
+ *   previous Mobile installation.
+ * @param authHandler optional application-scoped handler, held strongly by this configuration.
  */
 class HightouchPushConfig private constructor(
     val appId: String,
@@ -53,6 +58,9 @@ class HightouchPushConfig private constructor(
     val tokenUploadIntervalMillis: Long,
     val dataCollectionEnabledByDefault: Boolean,
     val messages: HightouchMessagesConfig?,
+    val mobileRegion: HightouchMobileRegion?,
+    val authHandler: HightouchPushAuthHandler?,
+    @get:JvmSynthetic internal val mobileBaseUrl: String?,
 ) {
     /**
      * Fluent builder for [HightouchPushConfig]. The required [appId] is the constructor
@@ -75,6 +83,11 @@ class HightouchPushConfig private constructor(
      * ```
      */
     class Builder(private val appId: String) {
+        /** Use the Mobile API with the Android push app's UUID and its region. */
+        constructor(appId: String, mobileRegion: HightouchMobileRegion) : this(appId) {
+            this.mobileRegion = mobileRegion
+        }
+
         private var urlHandler: HightouchUrlHandler? = null
         private var customActionHandler: HightouchCustomActionHandler? = null
         private var silentPushListener: HightouchSilentPushListener? = null
@@ -86,6 +99,18 @@ class HightouchPushConfig private constructor(
         private var tokenUploadIntervalMillis: Long = DEFAULT_TOKEN_UPLOAD_INTERVAL_MILLIS
         private var dataCollectionEnabledByDefault: Boolean = true
         private var messages: HightouchMessagesConfig? = null
+        private var mobileRegion: HightouchMobileRegion? = null
+        private var authHandler: HightouchPushAuthHandler? = null
+
+        @get:JvmSynthetic
+        @set:JvmSynthetic
+        internal var mobileBaseUrl: String? = null
+
+        /** See [HightouchPushConfig.mobileRegion]. */
+        fun setMobileRegion(region: HightouchMobileRegion?): Builder = apply { mobileRegion = region }
+
+        /** Register an application-scoped handler, not an Activity. */
+        fun setAuthHandler(handler: HightouchPushAuthHandler?): Builder = apply { authHandler = handler }
 
         fun setUrlHandler(handler: HightouchUrlHandler?): Builder = apply { urlHandler = handler }
 
@@ -139,6 +164,9 @@ class HightouchPushConfig private constructor(
                 tokenUploadIntervalMillis.coerceAtLeast(MIN_TOKEN_UPLOAD_INTERVAL_MILLIS),
             dataCollectionEnabledByDefault = dataCollectionEnabledByDefault,
             messages = messages,
+            mobileRegion = mobileRegion,
+            authHandler = authHandler,
+            mobileBaseUrl = mobileBaseUrl,
         )
     }
 
@@ -152,3 +180,9 @@ class HightouchPushConfig private constructor(
         val MIN_TOKEN_UPLOAD_INTERVAL_MILLIS: Long = TimeUnit.HOURS.toMillis(12)
     }
 }
+
+/** SDK QA only. Requires a region and an HTTPS Hightouch endpoint ending in `/v1/mobile`. */
+@InternalHightouchApi
+@JvmSynthetic
+fun HightouchPushConfig.Builder.setMobileBaseUrlOverride(url: String?): HightouchPushConfig.Builder =
+    apply { mobileBaseUrl = url }

@@ -1,5 +1,7 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile
 
+import com.hightouch.analytics.kotlin.push.HightouchPushConfig
+import com.hightouch.analytics.kotlin.push.MobileRegion
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
@@ -22,6 +24,17 @@ internal class MobileEnvironment(val appId: String, val baseUrl: String) {
         // Match the original text before any URL parser can normalize escapes, dot segments,
         // backslashes or whitespace. The restricted host alphabet also rules out userinfo.
         private val endpoint = Regex("""([A-Za-z]{5})://([A-Za-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?/v1/mobile/?""")
+
+        /** Null means legacy only if both region and override are absent; otherwise invalid. */
+        fun from(config: HightouchPushConfig): MobileEnvironment? {
+            val regionalUrl = when (config.mobileRegion?.supported ?: return null) {
+                MobileRegion.US_EAST_1 -> "https://api.us-east-1.hightouch.com/v1/mobile"
+                MobileRegion.US_EAST_2 -> "https://api.us-east-2.hightouch.com/v1/mobile"
+            }
+            if (!MobileValidation.appId(config.appId)) return null
+            val url = canonicalUrl(config.mobileBaseUrl ?: regionalUrl) ?: return null
+            return MobileEnvironment(config.appId.lowercase(), url)
+        }
 
         private fun canonicalUrl(value: String): String? {
             val (scheme, rawHost, port) = endpoint.matchEntire(value)?.destructured ?: return null
