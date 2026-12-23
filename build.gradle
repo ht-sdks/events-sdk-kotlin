@@ -11,6 +11,8 @@ buildscript {
         mavenCentral()
     }
     dependencies {
+        // The D8/R8 bundled with AGP 8.5 cannot rewrite Kotlin 2.4 metadata.
+        classpath 'com.android.tools:r8:9.6.3'
         // Kotlin 2.4.x requires AGP 8.5.2+.
         classpath 'com.android.tools.build:gradle:8.5.2'
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
