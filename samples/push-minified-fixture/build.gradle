@@ -1,0 +1,38 @@
+plugins {
+    id 'com.android.application'
+    id 'kotlin-android'
+}
+
+android {
+    namespace 'com.hightouch.push.minified'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.hightouch.push.minified'
+        minSdk 21
+        targetSdk 33
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    buildTypes {
+        debug {
+            // Use the normal test signing configuration but exercise the SDK's consumer rules.
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation project(':android-push')
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1'
+    // This unpublished app contains the test driver so R8 sees all calls into the SDK.
+    debugImplementation 'androidx.work:work-testing:2.7.1'
+    androidTestImplementation 'androidx.test.ext:junit:1.1.5'
+    androidTestImplementation 'androidx.test:runner:1.5.2'
+}

@@ -4,6 +4,11 @@ include ':android-push'
 include ':samples:kotlin-android-app'
 include ':samples:kotlin-android-app-destinations'
 include ':samples:kotlin-android-push-app'
+include ':samples:push-compat-fixture'
+include ':samples:push-minified-fixture'
+if (providers.gradleProperty('pushE2E').isPresent()) {
+    include ':samples:push-e2e-host'
+}
 include ':samples:java-android-app'
 include ':samples:kotlin-jvm-app'
 include ':e2e-cli'
