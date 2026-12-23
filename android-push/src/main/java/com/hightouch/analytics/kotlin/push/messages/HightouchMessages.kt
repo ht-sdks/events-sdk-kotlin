@@ -9,6 +9,7 @@ import com.hightouch.analytics.kotlin.core.Analytics
 import com.hightouch.analytics.kotlin.core.reportInternalError
 import com.hightouch.analytics.kotlin.push.CepEventTracking
 import com.hightouch.analytics.kotlin.push.HightouchPush
+import com.hightouch.analytics.kotlin.push.messages.internal.InboxIdentitySource
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageConsumptionLog
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageDismissalLog
 import com.hightouch.analytics.kotlin.push.messages.internal.MessageOwner
@@ -57,8 +58,10 @@ object HightouchMessages {
         val analytics: Analytics,
         val config: HightouchMessagesConfig,
         val preferences: MessagesPreferences,
-        val mobileScope: (() -> MobileInboxScope)?,
-    )
+        val identitySource: InboxIdentitySource,
+    ) {
+        fun cachedOwner() = identitySource.cachedOwner(analytics)
+    }
 
     @Volatile private var binding: Binding? = null
     private var store: MessageStore? = null
@@ -96,16 +99,24 @@ object HightouchMessages {
     val isInitialized: Boolean
         get() = binding != null
 
+    @JvmSynthetic
+    internal fun initialize(
+        analytics: Analytics,
+        context: Context,
+        config: HightouchMessagesConfig,
+        mobileScope: () -> MobileInboxScope,
+    ) = initialize(analytics, context, config, InboxIdentitySource.Mobile(mobileScope))
+
     /** Called by `HightouchPush.initialize(...)` when `HightouchPushConfig.messages` is set. */
     @JvmSynthetic
     internal fun initialize(
         analytics: Analytics,
         context: Context,
         config: HightouchMessagesConfig,
-        mobileScope: (() -> MobileInboxScope)? = null,
+        identitySource: InboxIdentitySource = InboxIdentitySource.Legacy(::legacyOwner) { HightouchPush.fcmToken },
     ) {
         val appContext = context.applicationContext ?: context
-        val next = Binding(analytics, config, MessagesPreferences(appContext), mobileScope)
+        val next = Binding(analytics, config, MessagesPreferences(appContext), identitySource)
         val location = testStoreLocation ?: MessageStoreLocation.AppContainer
         val previous = synchronized(stateLock) {
             binding = next
@@ -193,11 +204,9 @@ object HightouchMessages {
                 store = store,
                 client = client,
                 preferences = prefs,
-                ownerProvider = ::legacyOwner,
-                deviceTokenProvider = { HightouchPush.fcmToken },
+                identitySource = current.identitySource,
                 suppressedIds = ::suppressedIds,
                 onChange = { change -> notifyOnMain(current, change) },
-                mobileScope = current.mobileScope,
                 isBound = { binding === current },
             )
         }
@@ -227,12 +236,9 @@ object HightouchMessages {
         }
     }
 
-    private fun resolveOwner(current: Binding): MessageOwner? =
-        if (current.mobileScope != null) current.mobileScope.invoke().owner else legacyOwner(current.analytics)
-
     /** An owner ID alone can be reused in a different workspace before an async read returns. */
     private data class OwnedStore(val store: MessageStore, val owner: MessageOwner, val source: Binding) {
-        fun isCurrent() = binding === source && resolveOwner(source) == owner
+        fun isCurrent() = binding === source && source.cachedOwner() == owner
     }
 
     /** Blocks until a pending [initialize] has opened the store. */
@@ -240,7 +246,7 @@ object HightouchMessages {
         awaitSetup()
         val (current, store) = synchronized(stateLock) { binding to store }
         if (current == null || store == null) return null
-        val owner = resolveOwner(current) ?: return null
+        val owner = current.cachedOwner() ?: return null
         return OwnedStore(store, owner, current)
     }
 
@@ -590,7 +596,7 @@ object HightouchMessages {
      * response mustn't hold off the next foreground sync.
      */
     internal fun identityDidChange() {
-        if (binding?.mobileScope != null) return
+        if (binding?.identitySource is InboxIdentitySource.Mobile) return
         syncInternal(force = false, updatesCooldown = false, completion = null)
     }
 
@@ -600,14 +606,14 @@ object HightouchMessages {
      * like [identityDidChange]: the gateway links the token asynchronously after registration.
      */
     internal fun deviceTokenDidChange() {
-        if (binding?.mobileScope != null) return
+        if (binding?.identitySource is InboxIdentitySource.Mobile) return
         syncInternal(force = false, updatesCooldown = false, completion = null)
     }
 
     /** Called by the engine on a transition to a new, non-null fence, including rotation. */
     @JvmSynthetic
     internal fun mobileFenceDidChange() {
-        if (binding?.mobileScope == null) return
+        if (binding?.identitySource !is InboxIdentitySource.Mobile) return
         syncInternal(force = true, updatesCooldown = true, completion = null)
     }
 
@@ -617,7 +623,11 @@ object HightouchMessages {
      * Mobile already requires a confirmed token and link.
      */
     internal fun dataCollectionDidEnable() {
-        syncInternal(force = false, updatesCooldown = binding?.mobileScope != null, completion = null)
+        syncInternal(
+            force = false,
+            updatesCooldown = binding?.identitySource is InboxIdentitySource.Mobile,
+            completion = null,
+        )
     }
 
     /**

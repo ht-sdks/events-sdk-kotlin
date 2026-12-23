@@ -73,8 +73,7 @@ class MessagesSyncCoordinatorTest {
             store = store,
             client = MessagesHTTPClient(analytics, config, transport),
             preferences = preferences,
-            ownerProvider = ownerProvider,
-            deviceTokenProvider = deviceToken,
+            identitySource = InboxIdentitySource.Legacy(ownerProvider, deviceToken),
             suppressedIds = { _, returnedIds ->
                 returnedIdsSeen.add(returnedIds)
                 dismissed
@@ -96,6 +95,24 @@ class MessagesSyncCoordinatorTest {
     }
 
     private fun assertEmpty(change: HightouchMessagesChange) = assertTrue(change.isEmpty)
+
+    @Test
+    fun `legacy cache access never reads the device token`() {
+        val analytics = analytics()
+        var tokenReads = 0
+        val source = InboxIdentitySource.Legacy({ alice }) {
+            tokenReads++
+            DEVICE_TOKEN
+        }
+        assertEquals(alice, source.cachedOwner(analytics))
+        assertEquals(0, tokenReads)
+
+        val flight = checkNotNull(source.readyFlight(analytics))
+        assertEquals(1, tokenReads)
+        assertEquals(alice, flight.owner)
+        assertEquals(DEVICE_TOKEN, flight.token)
+        assertEquals("Flight(redacted)", flight.toString())
+    }
 
     @Test
     fun `a 200 with 3 messages stores the rows and reports one change`() {

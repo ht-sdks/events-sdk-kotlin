@@ -24,10 +24,8 @@ internal typealias SyncCompletion = (Result<HightouchMessagesChange>) -> Unit
  *
  * [sync] never blocks: the fetch and the store writes run on [dispatcher].
  *
- * @param ownerProvider resolves who the sync is for. Called once per [sync] and again when a
- *   queued follow-up starts.
- * @param deviceTokenProvider the registered FCM token, or null.
- * @param mobileScope when present, the only source of identity, token and fence.
+ * @param identitySource resolves a ready flight for each sync and queued follow-up. Mobile
+ *   flights are also revalidated before dispatch, reconciliation and delivery.
  * @param suppressedIds ids to keep out of the cache; read inside the store's write lock. Gets
  *   the response's ids when the response is complete and the sync stamps the cooldown, so it
  *   can prune consumptions the server has processed; null otherwise.
@@ -40,20 +38,14 @@ internal class MessagesSyncCoordinator(
     private val store: MessageStore,
     private val client: MessagesHTTPClient,
     private val preferences: MessagesPreferences,
-    private val ownerProvider: (Analytics) -> MessageOwner?,
-    private val deviceTokenProvider: () -> String?,
+    private val identitySource: InboxIdentitySource,
     private val suppressedIds: (owner: MessageOwner, returnedIds: Set<String>?) -> Set<String>,
     private val onChange: (HightouchMessagesChange) -> Unit,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val callbackPoster: (() -> Unit) -> Unit = MessagesMainThread::post,
     private val nowMillis: () -> Long = System::currentTimeMillis,
-    private val mobileScope: (() -> MobileInboxScope)? = null,
     private val isBound: () -> Boolean = { true },
 ) {
-    private data class Flight(val owner: MessageOwner, val token: String, val fence: String?) {
-        override fun toString() = "Flight(redacted)"
-    }
-
     private data class FollowUp(
         val force: Boolean,
         val updatesCooldown: Boolean,
@@ -63,7 +55,7 @@ internal class MessagesSyncCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
     @Volatile private var closed = false
-    private var inFlight: Flight? = null
+    private var inFlight: InboxFlight? = null
     private var inFlightCompletions: List<SyncCompletion> = emptyList()
     private var forceWhenReady = false
 
@@ -95,21 +87,15 @@ internal class MessagesSyncCoordinator(
     }
 
     @OptIn(InternalHightouchApi::class)
-    private fun currentFlight(): Flight? {
+    private fun currentFlight(): InboxFlight? {
         if (closed || !isBound() || !analytics.dataCollectionEnabled) return null
-        if (mobileScope != null) {
-            if (!analytics.enabled) return null
-            val view = mobileScope()
-            return Flight(view.owner ?: return null, view.token ?: return null, view.fence ?: return null)
-        }
-        val owner = ownerProvider(analytics)
-        val deviceToken = deviceTokenProvider()
-        if (owner?.kind != MessageOwner.Kind.USER_ID || deviceToken.isNullOrEmpty()) return null
-        return Flight(owner, deviceToken, null)
+        return identitySource.readyFlight(analytics)
     }
 
-    private fun isCurrent(flight: Flight): Boolean =
-        if (mobileScope == null) !closed && isBound() else currentFlight() == flight
+    private fun isCurrent(flight: InboxFlight): Boolean = when (flight) {
+        is InboxFlight.Legacy -> !closed && isBound()
+        is InboxFlight.Mobile -> currentFlight() == flight
+    }
 
     /** A null request drains the reserved follow-up. Only finish() does this. */
     private fun begin(incoming: FollowUp?) {
@@ -125,13 +111,14 @@ internal class MessagesSyncCoordinator(
                     queuedFollowUp = null
                 }
                 if (closed || flight == null) {
-                    if (mobileScope != null && force) forceWhenReady = true
+                    if (identitySource is InboxIdentitySource.Mobile && force) forceWhenReady = true
                     return@synchronized null
                 }
 
                 val flying = inFlight
                 // A different Mobile identity cannot use the previous flight's result or cooldown.
-                val forced = force || forceWhenReady || (mobileScope != null && flying != null && flying != flight)
+                val changedIdentity = flight is InboxFlight.Mobile && flying != null && flying != flight
+                val forced = force || forceWhenReady || changedIdentity
                 forceWhenReady = false
                 val pending = queuedFollowUp
                 if (flying != null || pending != null) {
@@ -155,7 +142,7 @@ internal class MessagesSyncCoordinator(
                 }
                 inFlight = flight
                 inFlightCompletions = completions
-                updatesCooldown || (mobileScope != null && forced)
+                updatesCooldown || (flight is InboxFlight.Mobile && forced)
             }
             if (flight == null || stamp == null) deliverResult(unchanged(), completions)
             else scope.launch { performFetch(flight, stamp) }
@@ -163,7 +150,7 @@ internal class MessagesSyncCoordinator(
         }
     }
 
-    private suspend fun performFetch(flight: Flight, updatesCooldown: Boolean) {
+    private suspend fun performFetch(flight: InboxFlight, updatesCooldown: Boolean) {
         var retriesRemaining = 1
         while (isCurrent(flight)) {
             val response = try {
@@ -194,7 +181,7 @@ internal class MessagesSyncCoordinator(
      */
     private fun handleFetchSuccess(
         response: MessagesFetchResponse,
-        flight: Flight,
+        flight: InboxFlight,
         updatesCooldown: Boolean,
     ): Result<HightouchMessagesChange> {
         if (!isCurrent(flight)) return unchanged()
@@ -254,7 +241,7 @@ internal class MessagesSyncCoordinator(
     private fun deliverResult(
         result: Result<HightouchMessagesChange>,
         completions: List<SyncCompletion>,
-        flight: Flight? = null,
+        flight: InboxFlight? = null,
     ) {
         if (flight == null && completions.isEmpty()) return
         callbackPoster {

@@ -15,6 +15,7 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -49,8 +50,7 @@ class MobileMessagesSyncTest {
                 transport.execute(request).also { onFetch() }
             },
             prefs,
-            ownerProvider = { error("Mobile cannot consult the legacy owner") },
-            deviceTokenProvider = { error("Mobile cannot consult push preferences") },
+            identitySource = InboxIdentitySource.Mobile { view },
             suppressedIds = { owner, ids ->
                 if (ids != null) MessageConsumptionLog(prefs).prune(owner, ids)
                 emptySet()
@@ -59,7 +59,6 @@ class MobileMessagesSyncTest {
             dispatcher = StandardTestDispatcher(scheduler),
             callbackPoster = { post(it) },
             nowMillis = { T0 + scheduler.currentTime },
-            mobileScope = { view },
         )
     }
 
@@ -73,6 +72,28 @@ class MobileMessagesSyncTest {
     private fun sync(force: Boolean = true) {
         coordinator.sync(force) { results.add(it.getOrThrow()) }
         scheduler.runCurrent()
+    }
+
+    @Test
+    fun mobileIdentity_readsOneSnapshotPerFlightAndKeepsCacheWhilePending() {
+        var reads = 0
+        val source = InboxIdentitySource.Mobile {
+            reads++
+            view
+        }
+        val flight = checkNotNull(source.readyFlight(analytics))
+        assertEquals(1, reads)
+        assertEquals(alice, flight.owner)
+        assertEquals("observed", flight.token)
+        assertEquals("fence", flight.fence)
+        assertEquals("Flight(redacted)", flight.toString())
+
+        view = MobileInboxScope("bob", "rotated")
+        assertEquals(bob, source.cachedOwner(analytics))
+        assertNull(source.readyFlight(analytics))
+        view = MobileInboxScope(null)
+        assertNull(source.cachedOwner(analytics))
+        assertNull(source.readyFlight(analytics))
     }
 
     @Test
@@ -113,8 +134,9 @@ class MobileMessagesSyncTest {
             transport.enqueueIds("stale")
             transport.enqueueIds("fresh")
             sync()
-            assertEquals(next.token, transport.requests.last().headers["x-hightouch-device-token"])
-            assertEquals(next.userId, transport.requests.last().headers["x-hightouch-user-id"])
+            val flight = checkNotNull(next.ready)
+            assertEquals(flight.token, transport.requests.last().headers["x-hightouch-device-token"])
+            assertEquals(flight.owner.id, transport.requests.last().headers["x-hightouch-user-id"])
         }
         assertEquals(6, transport.requestCount)
         assertEquals(9, results.size)
