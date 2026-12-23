@@ -50,7 +50,8 @@ internal data class ConsentSnapshot(
     val identityEpoch: Long,
     val sessionId: String? = null,
     val userId: String? = null,
-    val installationGeneration: String? = null,
+    /** State marker for delayed link notices; credential loading can lag or precede it. */
+    val deviceId: String? = null,
     val credential: InstallationCredential? = null,
     /** Non-null only for a confirmed guest with no pending or uncertain link intent. */
     val guestLinkVersion: Long? = null,
@@ -188,9 +189,7 @@ internal class ConsentCoordinator(
         private fun refusal(choice: Status?): Result? {
             val now = host.consentSnapshot()
             if (!fence.sameSession(now) || caller?.isActive == false) return Result.Superseded
-            if (guest && (fence.credential?.generation != now.credential?.generation ||
-                    fence.credential?.deviceId != now.credential?.deviceId)
-            ) return Result.NotGuest
+            if (guest && fence.credential?.deviceId != now.credential?.deviceId) return Result.NotGuest
             return now.refusal(guest, choice, prepare, fence.guestLinkVersion)
         }
 

@@ -18,10 +18,10 @@ import kotlinx.coroutines.sync.withLock
 
 internal class ConsentFixture(scope: CoroutineScope) : ConsentHost, HightouchPushAuthHandler {
     val topic = "abcdeabc-0000-0000-0000-000000000000"
-    val credential = InstallationCredential("12345678-1234-4234-8234-123456789012", ByteArray(32), "gen", 1)
+    val credential = InstallationCredential("12345678-1234-4234-8234-123456789012", ByteArray(32), 1)
     var state = ConsentSnapshot(
         MobileEnvironment("12345678-1234-4234-8234-123456789012", "https://api.hightouch.com/v1/mobile"),
-        engineGeneration = 1, identityEpoch = 2, installationGeneration = "gen",
+        engineGeneration = 1, identityEpoch = 2, deviceId = credential.deviceId,
         credential = credential, guestLinkVersion = 8_000_000_001L,
     )
     var now = 100_000L

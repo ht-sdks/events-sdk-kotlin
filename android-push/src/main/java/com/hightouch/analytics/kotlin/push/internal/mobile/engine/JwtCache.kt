@@ -159,7 +159,7 @@ internal class JwtCache(
             if (!now.enabled || !snapshot.sameSession(now)) return@postMain
             if (operation == Failure.Operation.LINK &&
                 (!now.collectionEnabled || now.unavailable != null || now.wipePending || now.logoutPending ||
-                    now.retired || snapshot.installationGeneration != now.installationGeneration)
+                    now.retired || snapshot.deviceId != now.deviceId)
             ) return@postMain
             try {
                 target.onAuthenticationFailed(Failure(userId, error, operation, disposition, snapshot.linkPending))

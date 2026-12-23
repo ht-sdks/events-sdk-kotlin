@@ -125,6 +125,28 @@ class JwtCacheTest {
     }
 
     @Test
+    fun delayedLinkNoticeChecksStateDeviceIdIndependentlyOfCredentialAndSession() = runTest {
+        val queue = mutableListOf<() -> Unit>()
+        val f = ConsentFixture(this).apply { session(); post = { queue.add(it) } }
+        assertTrue(f.cache.setJwt("U", "session.jwt.value"))
+        f.cache.notifyLink(f.state, Error.INVALID)
+        f.state = f.state.copy(deviceId = null)
+        queue.single().invoke()
+        assertTrue(f.failures.isEmpty())
+
+        f.cache.notifyLink(f.state, Error.INVALID)
+        f.state = f.state.copy(deviceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        queue.last().invoke()
+        assertTrue(f.failures.isEmpty())
+        assertEquals("session.jwt.value", f.cache.link(f.state).initial(askIfMissing = false))
+
+        f.cache.notifyLink(f.state, Error.EXPIRED)
+        f.state = f.state.copy(credential = null)
+        queue.last().invoke()
+        assertEquals(Error.EXPIRED, f.failures.single().error)
+    }
+
+    @Test
     fun noticesRecheckSessionAndGatesAtDelivery() = runTest {
         val queue = mutableListOf<() -> Unit>()
         val f = ConsentFixture(this).apply { session(); post = { queue.add(it) } }

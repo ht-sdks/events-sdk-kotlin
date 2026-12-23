@@ -11,6 +11,7 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.jsonObjectOrNull
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.text
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.version
+import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -215,6 +216,20 @@ class ConsentCoordinatorTest {
         f.atSlot = {}
         f.state = f.state.copy(safetyLimited = false)
         assertTrue(f.update(version, "one.two.three") is Result.Saved)
+    }
+
+    @Test
+    fun queuedGuestWriteChecksLoadedCredentialEvenWhenStateIdIsUnchanged() = runTest {
+        val f = ConsentFixture(this)
+        val version = f.guestVersion()
+        f.slot.lock()
+        val pending = async { f.consent.updateGuestSubscription(f.topic, Status.SUBSCRIBED, version) }
+        runCurrent()
+        f.state = f.state.copy(credential = InstallationCredential.mint(2))
+        f.slot.unlock()
+        assertEquals(Result.NotGuest, pending.await())
+        assertEquals(listOf(Operation.GUEST_READ), f.requests.map { it.operation })
+        assertTrue(!version.alreadyUsed)
     }
 
     @Test
