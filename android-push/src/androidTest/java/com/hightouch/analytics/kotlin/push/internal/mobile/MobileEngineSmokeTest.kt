@@ -91,7 +91,7 @@ class MobileEngineSmokeTest {
                     assertEquals(HightouchPushLinkState.Guest, persisted.linkState)
                     assertEquals(body.getString("deviceId"), persisted.deviceId)
                     assertEquals(1L, persisted.server?.tokenVersion)
-                    assertEquals(MobileHash.sha256("fixture-token"), persisted.ack?.token)
+                    assertEquals(MobileHash.sha256("fixture-token"), persisted.ack?.tokenHash)
                     assertNull(persisted.inFlight)
                     assertEquals(persisted.deviceId, (store.read() as CredentialResult.Found).credential.deviceId)
                 } finally {

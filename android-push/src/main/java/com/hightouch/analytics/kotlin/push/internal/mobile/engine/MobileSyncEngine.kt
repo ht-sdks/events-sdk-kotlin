@@ -46,7 +46,7 @@ internal class MobileSyncEngine(
     private val jwts = JwtCache(this, clock, scope, host.post, { host.auth }, host.report)
     // Session-local only. In Off mode the server may accept every JWT without verifying it.
     private val triedLinkJwtHashes = mutableSetOf<String>()
-    private val subscriptions = ConsentCoordinator(this, scope, jwts)
+    val subscriptions = ConsentCoordinator(this, scope, jwts)
     private val waiters = mutableListOf<CompletableDeferred<Identify>>()
     private val failures = mutableMapOf<Pool, Int>()
     private var timer: Job? = null
@@ -61,8 +61,8 @@ internal class MobileSyncEngine(
     val waitMillis get() = state.wait(Pool.SAFETY, clock())
     val credentialStatus get() = if (!resolved) "unavailable" else if (credential == null) "not_found" else "found"
     private val inboxFence get() = state.run {
-        mine?.takeIf { linked && server?.providerStatus == "active" && !wipe && durable &&
-            token?.let(MobileHash::sha256) == ack?.token && ack != null && MobileValidation.headerExact(user!!) }
+        mine?.takeIf { linked && server?.providerStatus == ProviderStatus.ACTIVE && !wipe && durable &&
+            token?.let(MobileHash::sha256) == ack?.tokenHash && ack != null && MobileValidation.headerExact(user!!) }
     }
 
     @Synchronized
@@ -303,7 +303,7 @@ internal class MobileSyncEngine(
             val now = clock()
             if (s.wipe && s.deviceId == null) { retire("confirmed"); return }
             val metadata = currentMetadata.takeUnless { metadataHash == s.rejectedMetadata }
-            val address = value?.let { Address(it, metadata) }
+            val address = value?.let { Address.fromProvider(it, metadata) }
             val op = s.next(address, now, host.heartbeatMillis, host.collection())
             if (op == null || !pending && rejected >= 8 && op != STATE) {
                 val wait = s.retryAt.keys.map { s.wait(it, now) }.filter { it > 0 }.minOrNull()
@@ -328,36 +328,43 @@ internal class MobileSyncEngine(
         val snapshot = consentSnapshot()
         if (snapshot.identityEpoch != s.userSeq) return false
         val auth = if (op == LINK) jwts.link(snapshot) else null
-        var jwt = auth?.initial(automatic = false, ask = true)
-        val address = if (op == REGISTER || op == TOKEN) Address(requireNotNull(value), metadata) else null
+        var jwt = auth?.initial()
+        val address = if (op == REGISTER || op == TOKEN) Address.fromProvider(requireNotNull(value), metadata) else null
         val write = if (op == STATE) null else replay ?: s.inFlight?.takeIf { it.op == WIPE }
             ?: InFlight(op, UUID.randomUUID().toString(), clock(), s.user?.let { s.userSeq }, address)
-        val body = when (op) {
-            REGISTER -> MobileBodies.register(id, value!!, metadata, startLinkIntent = write!!.userSeq != null)
-            TOKEN -> MobileBodies.token(id, value!!, s.server!!.tokenVersion, metadata)
-            LINK_INTENT -> MobileBodies.linkIntent(id, version)
-            LINK -> MobileBodies.link(id, version, s.server!!.intentRequestId!!, s.user!!)
-            STATE -> MobileBodies.state(id, s.inFlight?.key)
-            else -> null
+        val payload = when (op) {
+            REGISTER -> MobilePayload.register(id, value!!, metadata, startLinkIntent = write!!.userSeq != null)
+            TOKEN -> MobilePayload.token(id, value!!, s.server!!.tokenVersion, metadata)
+            LINK_INTENT -> MobilePayload.linkIntent(id, version)
+            LINK -> MobilePayload.link(id, version, s.server!!.intentRequestId!!, s.user!!)
+            STATE -> MobilePayload.state(id, s.inFlight?.key)
+            UNLINK -> MobilePayload.unlink(version, s.server?.intentRequestId)
+            WIPE -> MobilePayload.wipe(version)
+            else -> error("Consent requests use the subscriptions coordinator")
         }
         if (state !== s || value != token || !enabled) return false
         if (write != null && !update { if (it === s) it.copy(deviceId = id, inFlight = write) else it }) return false
         repeat(2) { attempt ->
-            val request = MobileRequest(s.env, op, secret, body, jwt, s.server?.intentRequestId?.takeIf { op == UNLINK },
-                write?.key, version.takeIf { op == WIPE || op == UNLINK })
+            val request = MobileRequest(s.env, payload, secret, jwt, write?.key)
             val response = exchange(request, s) ?: return false
             if (response.success) {
                 failures.remove(op.pool)
                 if (op == LINK) failures.remove(Pool.VERIFICATION)
                 if (op != STATE) rejected = 0
                 lastProbe = clock()
-                if (op == WIPE) return retire("confirmed")
-                if (!update { it.accept(requireNotNull(response.data), clock()) }) return false
+                val device = when (val result = response.data) {
+                    MobileSuccess.Revoked -> return retire("confirmed")
+                    is MobileSuccess.Device -> result
+                    else -> error("Unexpected result for device request")
+                }
+                if (!update { it.accept(device, clock()) }) return false
                 if (op == LINK) synchronized(this) {
                     if (!state.linked || state.userSeq != s.userSeq) return true
-                    val warning = JwtError.values().find { it.code == response.warning }
+                    // A replay can carry an older warning alongside a newer verified snapshot.
+                    val verified = state.server!!.linkVerified
+                    val warning = JwtError.entries.find { !verified && it.code == response.warning }
                     if (warning != null) jwts.notifyLink(snapshot, warning, warning = true)
-                    settle(Identify.Linked(state.server!!.linkVerified, warning))
+                    settle(Identify.Linked(verified, warning))
                 }
                 return true
             }
@@ -370,7 +377,7 @@ internal class MobileSyncEngine(
                 // The gateway's timezone database can differ from Android's. A new body
                 // needs a fresh key, and the rejected metadata must not trigger a heartbeat.
                 if (address != null && metadata != null && response.code == "invalid_request") {
-                    return update { it.copy(inFlight = null, rejectedMetadata = address.metadata) }
+                    return update { it.copy(inFlight = null, rejectedMetadata = address.metadataHash) }
                 }
                 return failure(op, response)
             }
@@ -391,7 +398,7 @@ internal class MobileSyncEngine(
     private suspend fun resolveRegistration(s: State, value: String?, metadata: JsonObject?, response: MobileResponse): Boolean {
         val write = requireNotNull(s.inFlight)
         val age = clock() - write.at
-        if (!s.wipe && collect && value != null && write.address == Address(value, metadata) &&
+        if (!s.wipe && collect && value != null && write.address == Address.fromProvider(value, metadata) &&
             s.wait(Pool.REGISTRATION, clock()) == 0L && age in 0 until DAY
         ) return send(s, REGISTER, value, metadata, write)
         if (age in 0 until 600_000L) return defer(Pool.STANDARD, response)
@@ -459,7 +466,7 @@ internal class MobileSyncEngine(
             guestLinkVersion = server?.linkVersion?.takeIf { user == null && !unlinking && !wipe },
             enabled = enabled, collectionEnabled = collect, credentialReady = ready.isCompleted,
             credentialInaccessible = !resolved || !durable, wipePending = wipe, logoutPending = unlinking,
-            evidencePending = inFlight != null, linkPending = server?.linkState == "link_pending",
+            evidencePending = inFlight != null, linkPending = server?.linkState == LinkStatus.LINK_PENDING,
             standardLimited = wait(Pool.STANDARD, clock()) > 0, safetyLimited = wait(Pool.SAFETY, clock()) > 0)
     }
 
@@ -476,13 +483,4 @@ internal class MobileSyncEngine(
             }
             response
         }
-
-    suspend fun consent(pkid: String?, topicId: String, prepare: Boolean, status: HightouchPushSubscriptionStatus?,
-                        version: HightouchPushConsentVersion?, jwt: String?) = when {
-        pkid == null && status == null -> subscriptions.getGuestSubscription(topicId)
-        pkid == null -> subscriptions.updateGuestSubscription(topicId, requireNotNull(status), version)
-        prepare -> subscriptions.prepareSubscriptionUpdate(pkid, topicId, jwt)
-        status == null -> subscriptions.getSubscription(pkid, topicId, jwt)
-        else -> subscriptions.updateSubscription(pkid, topicId, status, version, jwt)
-    }
 }

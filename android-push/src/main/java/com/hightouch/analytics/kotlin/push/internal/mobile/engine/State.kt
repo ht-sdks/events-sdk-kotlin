@@ -11,6 +11,7 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.api.*
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation.*
 import com.hightouch.analytics.kotlin.push.internal.mobile.state.*
 import java.io.IOException
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,18 +26,22 @@ internal val Operation.pool get() = when (this) {
     else -> Pool.STANDARD
 }
 
+/** Only hashes cross the persistence boundary. Keep the original state file keys. */
 @Serializable
-internal data class Snapshot(
-    val linkState: String, val linkVersion: Long, val tokenVersion: Long, val stateSeq: Long,
-    val providerStatus: String, val linkVerified: Boolean,
-    val intentRequestId: String? = null, val linkRequestId: String? = null,
-)
+internal class Address private constructor(
+    @SerialName("token") val tokenHash: String,
+    @SerialName("metadata") val metadataHash: String,
+) {
+    override fun equals(other: Any?) =
+        other is Address && tokenHash == other.tokenHash && metadataHash == other.metadataHash
 
-/** Only hashes cross the persistence boundary. Never save a request, FCM token, secret or JWT. */
-@Serializable
-internal data class Address(val token: String, val metadata: String) {
-    constructor(token: String, metadata: JsonObject?) : this(MobileHash.sha256(token), MobileHash.sha256(metadata.toString()))
+    override fun hashCode() = 31 * tokenHash.hashCode() + metadataHash.hashCode()
     override fun toString() = "Address"
+
+    companion object {
+        fun fromProvider(token: String, metadata: JsonObject?) =
+            Address(MobileHash.sha256(token), MobileHash.sha256(metadata.toString()))
+    }
 }
 
 @Serializable
@@ -71,11 +76,11 @@ internal data class State(
     val authBlock: HightouchPushJwtError? = null,
     val retryAt: Map<Pool, Long> = emptyMap(),
 ) {
-    val linked get() = user != null && mine != null && server?.linkState == "linked" && server.linkRequestId == mine
-    val ownsIntent get() = user != null && mine != null && server?.linkState == "link_pending" && server.intentRequestId == mine
+    val linked get() = user != null && mine != null && server?.linkState == LinkStatus.LINKED && server.linkRequestId == mine
+    val ownsIntent get() = user != null && mine != null && server?.linkState == LinkStatus.LINK_PENDING && server.intentRequestId == mine
     val unknownInstallation get() = server == null && (probe || conflict)
     val unlinking get() = user == null && deviceId != null &&
-        (server != null && server.linkState != "guest" || inFlight?.op == LINK_INTENT ||
+        (server != null && server.linkState != LinkStatus.GUEST || inFlight?.op == LINK_INTENT ||
             inFlight?.op == REGISTER && inFlight.userSeq != null || unknownInstallation)
     val linkState: Link get() = when {
         wipe -> Link.Unavailable(HightouchPushUnavailableReason.DELETION_PENDING)
@@ -98,29 +103,29 @@ internal data class State(
 
     /** A receipt belongs to a past write, but its accompanying snapshot is current. Never
      * assign ownership from the receipt alone, even when the user signed back in as A. */
-    fun accept(data: JsonObject, now: Long): State {
-        require(data.text("deviceId") == deviceId)
-        val snapshot = json.decodeFromJsonElement(Snapshot.serializer(), data)
+    fun accept(data: MobileSuccess.Device, now: Long): State {
+        require(data.deviceId == deviceId)
+        val snapshot = data.snapshot
         if (server != null && snapshot.stateSeq < server.stateSeq) return copy(probe = true)
         val write = inFlight
-        val receipt = write != null && data.text("requestId") == write.key && data.text("outcome") == "applied"
+        val receipt = write != null && data.receipt?.requestId == write.key && data.receipt.applied
         val key = write?.key?.takeIf {
             user != null && write.userSeq == userSeq && when (write.op) {
-                REGISTER -> receipt && snapshot.linkVersion == 0L && snapshot.linkState == "link_pending"
-                LINK_INTENT -> snapshot.linkState == "link_pending"
-                LINK -> snapshot.linkState == "linked"
+                REGISTER -> receipt && snapshot.linkVersion == 0L && snapshot.linkState == LinkStatus.LINK_PENDING
+                LINK_INTENT -> snapshot.linkState == LinkStatus.LINK_PENDING
+                LINK -> snapshot.linkState == LinkStatus.LINKED
                 else -> false
             }
         }
         val owner = when (snapshot.linkState) {
-            "linked" -> snapshot.linkRequestId
-            "link_pending" -> snapshot.intentRequestId
-            else -> null
+            LinkStatus.LINKED -> snapshot.linkRequestId
+            LinkStatus.LINK_PENDING -> snapshot.intentRequestId
+            LinkStatus.GUEST -> null
         }
         val expected = when {
             write?.op == REGISTER -> 1L
             write?.op != TOKEN || server == null -> null
-            ack == null || ack.token == write.address?.token -> server.tokenVersion
+            ack == null || ack.tokenHash == write.address?.tokenHash -> server.tokenVersion
             else -> server.tokenVersion + 1
         }
         val proven = write?.address?.takeIf { receipt && snapshot.tokenVersion == expected }
@@ -176,12 +181,12 @@ internal fun State.next(address: Address?, now: Long, interval: Long, collection
         // Resolve uncertainty or a known stale version first. A routine refresh can wait.
         inFlight != null || conflict || unknownInstallation -> STATE
         wipe -> WIPE
-        user == null && server != null && server.linkState != "guest" -> UNLINK
+        user == null && server != null && server.linkState != LinkStatus.GUEST -> UNLINK
         probe -> STATE
         server == null -> if (address != null && collect) REGISTER else null
         !collect -> null
         user != null && !linked && !ownsIntent -> LINK_INTENT
-        address != null && (address.token != ack?.token || server.providerStatus == "active" &&
+        address != null && (address.tokenHash != ack?.tokenHash || server.providerStatus == ProviderStatus.ACTIVE &&
             (address != ack || now < ackAt || now - ackAt >= interval)) -> TOKEN
         ownsIntent && authBlock == null && wait(Pool.VERIFICATION, now) == 0L -> LINK
         else -> null

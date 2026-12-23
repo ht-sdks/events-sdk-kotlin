@@ -5,6 +5,7 @@ import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult as Identi
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult as Subscription
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileHost
+import com.hightouch.analytics.kotlin.push.internal.mobile.api.LinkStatus
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileRequest
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation.*
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.flag
@@ -174,7 +175,15 @@ internal class MobileAcceptanceHarness {
         version: HightouchPushConsentVersion? = null,
         token: String? = profile?.let(::jwt),
     ): Deferred<Subscription> = CoroutineScope(dispatcher).async {
-        engine.consent(profile, TOPIC, prepare, status, version, token)
+        with(engine.subscriptions) {
+            when {
+                profile == null && status == null -> getGuestSubscription(TOPIC)
+                profile == null -> updateGuestSubscription(TOPIC, requireNotNull(status), version)
+                prepare -> prepareSubscriptionUpdate(profile, TOPIC, token)
+                status == null -> getSubscription(profile, TOPIC, token)
+                else -> updateSubscription(profile, TOPIC, status, version, token)
+            }
+        }
     }.also { deliveries += it }
 
     fun <T> result(value: Deferred<T>): T {
@@ -220,7 +229,7 @@ internal class MobileAcceptanceHarness {
         val key = checkNotNull(request.idempotencyKey)
         val write = checkNotNull(saved.inFlight)
         check(write.op == op && write.key == key) { "Undurable $op" }
-        if (op == TOKEN && saved.server?.linkState == "linked") check(saved.linked && saved.user == wanted)
+        if (op == TOKEN && saved.server?.linkState == LinkStatus.LINKED) check(saved.linked && saved.user == wanted)
         if (op == LINK_INTENT || op == LINK) check(saved.user != null && saved.user == wanted)
         if (op == LINK) {
             val subject = checkNotNull(fields.text("userId"))
