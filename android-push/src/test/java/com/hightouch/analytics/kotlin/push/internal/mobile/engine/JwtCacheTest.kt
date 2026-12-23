@@ -33,9 +33,9 @@ class JwtCacheTest {
         assertNull(f.cache.link(f.state).initial())
         assertTrue(f.cache.setJwt("U", "one.two.three"))
         assertEquals("one.two.three", f.cache.profile(f.state, "U", null).initial())
-        assertNull(f.cache.profile(f.state, "P", null).initial(ask = false))
+        assertNull(f.cache.profile(f.state, "P", null).initial(askIfMissing = false))
         f.cache.clear()
-        assertNull(f.cache.link(f.state).initial(ask = false))
+        assertNull(f.cache.link(f.state).initial(askIfMissing = false))
     }
 
     @Test
@@ -61,12 +61,12 @@ class JwtCacheTest {
     @Test
     fun passiveRetriesRefreshExpiringTokensWithoutRequestingAnInitialToken() = runTest {
         val f = ConsentFixture(this).apply { session() }
-        assertNull(f.cache.link(f.state).initial(automatic = true, ask = false))
+        assertNull(f.cache.link(f.state).initial(askIfMissing = false))
         assertTrue(f.reasons.isEmpty())
         val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
         assertTrue(f.cache.setJwt("U", jwt))
         f.answer = { it.onJwt("replacement.jwt.value") }
-        assertEquals("replacement.jwt.value", f.cache.link(f.state).initial(automatic = true, ask = false))
+        assertEquals("replacement.jwt.value", f.cache.link(f.state).initial(askIfMissing = false))
         assertEquals(listOf(Reason.Expiring), f.reasons)
     }
 
@@ -83,8 +83,8 @@ class JwtCacheTest {
         assertNull(attempt.refresh(Error.EXPIRED, sent))
         assertNull(attempt.refresh(Error.INVALID, sent))
         assertEquals(listOf(Reason.Initial, Reason.Rejected(Error.EXPIRED)), f.reasons)
-        assertNull(f.cache.link(f.state).initial(ask = false))
-        assertEquals("valid.jwt.value", f.cache.link(f.state).initial(automatic = true))
+        assertNull(f.cache.link(f.state).initial(askIfMissing = false))
+        assertEquals("valid.jwt.value", f.cache.link(f.state).initial())
     }
 
     @Test

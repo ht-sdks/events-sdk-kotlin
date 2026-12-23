@@ -148,11 +148,11 @@ class ConsentCoordinatorTest {
         assertEquals(listOf("token.1.new", "token.2.new"), f.requests.map { it.jwt })
         assertEquals(1, f.requests.map { it.body }.distinct().size)
         assertEquals("P", f.failures.single().userId)
-        assertEquals("session.jwt.value", f.cache.link(f.state).initial(ask = false))
+        assertEquals("session.jwt.value", f.cache.link(f.state).initial(askIfMissing = false))
         f.respond = { f.success(it) }
         assertEquals(Result.NeedsVersion(VersionReason.ALREADY_USED), f.update(version, "third.jwt.value"))
         assertTrue(f.update(Version.fromExternal("new-choice"), "third.jwt.value") is Result.Saved)
-        assertEquals("session.jwt.value", f.cache.link(f.state).initial(ask = false))
+        assertEquals("session.jwt.value", f.cache.link(f.state).initial(askIfMissing = false))
     }
 
     @Test

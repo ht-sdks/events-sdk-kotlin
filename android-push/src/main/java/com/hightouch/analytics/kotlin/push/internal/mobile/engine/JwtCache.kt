@@ -16,7 +16,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 
 internal interface JwtAttempt {
-    suspend fun initial(automatic: Boolean = false, ask: Boolean = true): String?
+    suspend fun initial(askIfMissing: Boolean = true): String?
     suspend fun refresh(error: JwtError, rejected: String?): String?
 }
 
@@ -29,7 +29,7 @@ internal class JwtCache(
     private val handler: () -> HightouchPushAuthHandler?,
     private val report: (String) -> Unit,
 ) {
-    private class Slot(val owner: ConsentSnapshot? = null) {
+    private class Slot(val owner: SessionKey? = null) {
         val token = AtomicReference<String?>()
     }
 
@@ -46,8 +46,8 @@ internal class JwtCache(
         if (snapshot.userId != subject || snapshot.sessionId == null || !snapshot.sameSession(host.consentSnapshot())) {
             return Slot()
         }
-        session?.let { if (it.owner?.sameSession(snapshot) == true) return it }
-        return Slot(snapshot.copy(credential = null)).also { session = it }
+        session?.let { if (it.owner == snapshot.session) return it }
+        return Slot(snapshot.session).also { session = it }
     }
 
     fun setJwt(userId: String, jwt: String): Boolean {
@@ -67,17 +67,18 @@ internal class JwtCache(
     fun profile(snapshot: ConsentSnapshot, pkid: String, jwt: String?): JwtAttempt = Attempt(snapshot, pkid, jwt)
 
     private inner class Attempt(
-        val snapshot: ConsentSnapshot,
+        snapshot: ConsentSnapshot,
         val subject: String,
         val supplied: String?,
     ) : JwtAttempt {
+        private val key = snapshot.session
         private val entry = slot(snapshot, subject)
         private var refreshed = false
 
         private fun current() = subject.isNotEmpty() && (entry.owner == null || entry === session) &&
-            snapshot.sameSession(host.consentSnapshot())
+            key == host.consentSnapshot().session
 
-        override suspend fun initial(automatic: Boolean, ask: Boolean): String? {
+        override suspend fun initial(askIfMissing: Boolean): String? {
             if (!current()) return null
             if (supplied != null) {
                 if (!MobileValidation.jwt(supplied)) return null
@@ -85,7 +86,7 @@ internal class JwtCache(
             }
             val token = entry.token.get()
             return when {
-                token == null -> if (ask) request(Reason.Initial, null) else null
+                token == null -> if (askIfMissing) request(Reason.Initial, null) else null
                 expiring(token) -> request(Reason.Expiring, token)
                 else -> token
             }

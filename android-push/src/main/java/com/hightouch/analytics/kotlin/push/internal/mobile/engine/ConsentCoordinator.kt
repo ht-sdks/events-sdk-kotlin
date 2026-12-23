@@ -1,5 +1,6 @@
 package com.hightouch.analytics.kotlin.push.internal.mobile.engine
 
+import com.hightouch.analytics.kotlin.push.ConsentBinding
 import com.hightouch.analytics.kotlin.push.HightouchPushAuthFailure.Operation as AuthOperation
 import com.hightouch.analytics.kotlin.push.HightouchPushConsentVersion as Version
 import com.hightouch.analytics.kotlin.push.HightouchPushConsentVersionReason as VersionReason
@@ -10,11 +11,10 @@ import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionStatus as St
 import com.hightouch.analytics.kotlin.push.HightouchPushUnavailableReason as Reason
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileEnvironment
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
-import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileBodies
+import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobilePayload
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileRequest
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileResponse
-import com.hightouch.analytics.kotlin.push.internal.mobile.api.Operation
-import com.hightouch.analytics.kotlin.push.internal.mobile.api.text
+import com.hightouch.analytics.kotlin.push.internal.mobile.api.MobileSuccess
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -31,6 +31,17 @@ internal interface ConsentHost {
 
     /** Check beforeSend exactly once in the lifecycle send slot. Only unsubscribes use the safety pool. */
     suspend fun sendConsent(request: MobileRequest, safety: Boolean, beforeSend: () -> Boolean): MobileResponse?
+}
+
+/** Stable across readiness changes, distinct even after signing back in as the same user. */
+internal data class SessionKey(
+    val environmentKey: String,
+    val engineGeneration: Long,
+    val identityEpoch: Long,
+    val userId: String?,
+    val sessionId: String?,
+) {
+    override fun toString() = "SessionKey(redacted)"
 }
 
 internal data class ConsentSnapshot(
@@ -59,12 +70,9 @@ internal data class ConsentSnapshot(
 ) {
     override fun toString() = "ConsentSnapshot"
 
-    fun sameIdentity(other: ConsentSnapshot) =
-        environment.key == other.environment.key && engineGeneration == other.engineGeneration &&
-            identityEpoch == other.identityEpoch
+    val session = SessionKey(environment.key, engineGeneration, identityEpoch, userId, sessionId)
 
-    fun sameSession(other: ConsentSnapshot) =
-        sameIdentity(other) && userId == other.userId && sessionId == other.sessionId
+    fun sameSession(other: ConsentSnapshot) = session == other.session
 
     fun ready(guest: Boolean) = recordReady && (!guest || credentialReady)
 
@@ -113,7 +121,8 @@ internal class ConsentCoordinator(
 
     // Version handles must not retain the engine or its installation credential.
     private val owner = Any()
-    private class Origin(val owner: Any, val session: ConsentSnapshot, val guest: Boolean)
+    private class Origin(val owner: Any, val session: SessionKey, val guest: Boolean) : ConsentBinding
+    private class Write(val status: Status, val version: Version)
 
     private inner class Call(
         val profile: String?,
@@ -159,20 +168,21 @@ internal class ConsentCoordinator(
                 fence = now
             }
             refusal(status)?.let { return it }
-            if (status != null) {
+            val write = if (status != null) {
                 if (version == null || version.rawValue.isEmpty()) return Result.NeedsVersion(VersionReason.MISSING)
                 if (version.alreadyUsed) return Result.NeedsVersion(VersionReason.ALREADY_USED)
                 val origin = version.binding as? Origin
                 if (guest != (origin?.guest == true)) return Result.NeedsVersion(VersionReason.MISMATCHED)
-                if (origin != null && (origin.owner !== owner || !origin.session.sameSession(fence))) return Result.Superseded
-            }
+                if (origin != null && (origin.owner !== owner || origin.session != fence.session)) return Result.Superseded
+                Write(status, version)
+            } else null
             val body = try {
-                body(status)
+                body(write)
             } catch (_: IllegalArgumentException) {
                 return Result.Rejected("invalid_request")
             }
             auth = profile?.let { jwts.profile(fence, it, jwt) }
-            return exchange(status, body, auth?.initial())
+            return exchange(write, body, auth?.initial())
         }
 
         private fun refusal(choice: Status?): Result? {
@@ -184,34 +194,27 @@ internal class ConsentCoordinator(
             return now.refusal(guest, choice, prepare, fence.guestLinkVersion)
         }
 
-        private fun body(choice: Status?): String {
-            val value = if (choice == Status.SUBSCRIBED) "subscribed" else "unsubscribed"
+        private fun body(write: Write?): MobilePayload {
             if (profile != null) {
-                return if (choice == null) MobileBodies.profileRead(profile, topic, prepare)
-                else MobileBodies.profileUpdate(profile, topic, version!!.rawValue, value)
+                return if (write == null) MobilePayload.profileRead(profile, topic, prepare)
+                else MobilePayload.profileUpdate(profile, topic, write.version.rawValue, write.status)
             }
             val device = requireNotNull(fence.credential).deviceId
             val link = requireNotNull(fence.guestLinkVersion)
-            return if (choice == null) MobileBodies.guestRead(device, link, topic)
-            else MobileBodies.guestUpdate(device, link, topic, version!!.rawValue, value)
+            return if (write == null) MobilePayload.guestRead(device, link, topic)
+            else MobilePayload.guestUpdate(device, link, topic, write.version.rawValue, write.status)
         }
 
-        private suspend fun exchange(choice: Status?, payload: String, token: String?): Result {
-            val write = choice != null
-            val operation = when {
-                guest && write -> Operation.GUEST_UPDATE
-                guest -> Operation.GUEST_READ
-                write -> Operation.PROFILE_UPDATE
-                else -> Operation.PROFILE_READ
-            }
+        private suspend fun exchange(write: Write?, payload: MobilePayload, token: String?): Result {
+            val choice = write?.status
             refusal(choice)?.let { return it }
-            val request = MobileRequest(fence.environment, operation, fence.credential.takeIf { guest }, payload, token)
+            val request = MobileRequest(fence.environment, payload, fence.credential.takeIf { guest }, token)
             var refused: Result? = null
             val before = sends
             val response = host.sendConsent(request, choice == Status.UNSUBSCRIBED) {
                 refused = refusal(choice) ?: when {
                     sends == 0 && !handedOff.compareAndSet(false, true) -> Result.Superseded
-                    sends == 0 && write && !version!!.consume() -> Result.NeedsVersion(VersionReason.ALREADY_USED)
+                    sends == 0 && write != null && !write.version.consume() -> Result.NeedsVersion(VersionReason.ALREADY_USED)
                     else -> null
                 }
                 if (refused == null) sends++
@@ -220,18 +223,18 @@ internal class ConsentCoordinator(
             if (!fence.sameSession(host.consentSnapshot())) return Result.Superseded
 
             val error = JwtError.entries.firstOrNull { it.code == response.code }
-            val op = if (write) AuthOperation.SUBSCRIPTION_UPDATE else AuthOperation.SUBSCRIPTION_READ
+            val op = if (write != null) AuthOperation.SUBSCRIPTION_UPDATE else AuthOperation.SUBSCRIPTION_READ
             if (profile != null && error != null && (response.status == 401 || response.status == 403)) {
                 refusal(choice)?.let { return it }
                 val retry = if (choice == status) auth?.refresh(error, token) else null
-                if (retry != null) return exchange(choice, payload, retry)
+                if (retry != null) return exchange(write, payload, retry)
                 refusal(choice)?.let { return it }
                 jwts.notify(fence, profile, error, op, warning = false)
                 return Result.AuthenticationFailed(error)
             }
             return when {
-                response.success -> success(response, op, write)
-                response.ambiguous && write -> {
+                response.success -> success(response, op, write != null)
+                response.ambiguous && write != null -> {
                     // One optional display read, never a second write or a new JWT prompt.
                     val read = if (sends == 1 && host.consentSnapshot().collectionEnabled) {
                         exchange(null, body(null), token)
@@ -250,17 +253,18 @@ internal class ConsentCoordinator(
             val data = requireNotNull(response.data)
             val warning = JwtError.entries.firstOrNull { it.code == response.warning }
             if (warning != null && profile != null) jwts.notify(fence, profile, warning, op, warning = true)
-            if (write && !guest && response.outcome == "accepted") return Result.SavedUnverified(warning)
-            val origin = Origin(owner, fence.copy(credential = null), guest)
-            val next = Version(requireNotNull(data.text("consentVersion")), origin)
-            if (prepare) return Result.Prepared(next)
-            val subscription = Subscription(
-                topic,
-                if (data.text("consentStatus") == "subscribed") Status.SUBSCRIBED else Status.UNSUBSCRIBED,
-                if (data.text("source") == "default") Subscription.Source.DEFAULT else Subscription.Source.EXPLICIT,
-                next,
-            )
-            return if (write) Result.Saved(subscription) else Result.Loaded(subscription)
+            val origin = Origin(owner, fence.session, guest)
+            return when (data) {
+                MobileSuccess.Accepted -> Result.SavedUnverified(warning)
+                is MobileSuccess.Prepared -> Result.Prepared(Version.issued(data.version, origin))
+                is MobileSuccess.Subscription -> {
+                    val subscription = Subscription(
+                        data.topicId, data.status, data.source, Version.issued(data.version, origin),
+                    )
+                    if (write) Result.Saved(subscription) else Result.Loaded(subscription)
+                }
+                is MobileSuccess.Device, MobileSuccess.Revoked -> error("Unexpected device result for consent")
+            }
         }
     }
 }
