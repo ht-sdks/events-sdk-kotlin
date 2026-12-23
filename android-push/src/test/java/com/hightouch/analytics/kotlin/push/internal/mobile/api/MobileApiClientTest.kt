@@ -241,6 +241,51 @@ internal class MobileApiClientTest {
 
     @ParameterizedTest
     @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
+    fun `consent writes never reuse idle connections but reads still do`(operation: Operation) = runBlocking {
+        val read = if (operation == Operation.GUEST_UPDATE) Operation.GUEST_READ else Operation.PROFILE_READ
+        // A sequence number of zero means the first request on that HTTP/1.1 connection.
+        val sequences = listOf(read, operation, operation, read).map { op ->
+            server.enqueue(MockResponse().setResponseCode(429))
+            assertEquals(429, api.send(request(op)).status)
+            take().sequenceNumber
+        }
+        assertEquals(listOf(0, 0, 0, 1), sequences)
+    }
+
+    @ParameterizedTest
+    @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
+    fun `HTTP2 consent writes keep the socket open through the response and then close it`(operation: Operation) = runBlocking {
+        server.protocols = listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)
+        var releasedConnection: Connection? = null
+        var openAtRelease = false
+        val listener = object : EventListener() {
+            override fun connectionReleased(call: Call, connection: Connection) {
+                // OkHttp releases a fixed-length body at the last byte, potentially before
+                // the stream ends. Check the socket here without racing the final frame.
+                releasedConnection = connection
+                openAtRelease = !connection.socket().isClosed
+            }
+        }
+        val transport = MobileApiClient(client.newBuilder().eventListener(listener).build())
+        val status = if (operation == Operation.GUEST_UPDATE) "subscribed" else "unsubscribed"
+        server.enqueue(MockResponse().setBody("""
+            {"requestId":"$key","outcome":"applied","data":{
+              "topicId":"$topic","source":"explicit","consentStatus":"$status","consentVersion":"v2"
+            }}
+        """.trimIndent()))
+
+        val result = transport.send(request(operation))
+
+        val connection = checkNotNull(releasedConnection)
+        assertEquals(Protocol.HTTP_2, connection.protocol())
+        assertTrue(openAtRelease, "Closed the socket before the response finished")
+        assertTrue(result.success)
+        assertTrue(connection.socket().isClosed, "A later write must not reuse this connection")
+        assertEquals(1, server.requestCount)
+    }
+
+    @ParameterizedTest
+    @EnumSource(Operation::class, names = ["GUEST_UPDATE", "PROFILE_UPDATE"])
     fun `503 with immediate retry never resends a consent write`(operation: Operation) = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After: 0").setBody("""{"code":"policy_unavailable"}"""))
         server.enqueue(MockResponse().setResponseCode(409))
