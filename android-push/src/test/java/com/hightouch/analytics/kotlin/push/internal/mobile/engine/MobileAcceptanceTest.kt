@@ -383,6 +383,33 @@ class MobileAcceptanceTest {
         assertFalse(device.verified)
     }
 
+    @Test fun `setJwt links without waiting for the outstanding provider callback`() = handset {
+        start()
+        holdAuth = true
+        val pending = identify("A", null)
+        drain()
+        val callback = callbacks.single()
+        turn { engine.setJwt("A", jwt("A")) }
+        assertEquals(Identify.Linked(true), result(pending))
+        callback.onJwt(jwt("stale"))
+        advance(10_000)
+        assertEquals(jwt("A"), server.calls(LINK).single().request.jwt)
+    }
+
+    @Test fun `logout and wipe can send while the JWT provider is silent`() {
+        for (deleting in listOf(false, true)) handset {
+            start()
+            holdAuth = true
+            turn { identify("A", null) }
+            val callback = callbacks.single()
+            turn { if (deleting) wipe() else logout() }
+            assertEquals(1, server.calls(if (deleting) WIPE else UNLINK).size)
+            callback.onJwt(jwt("A"))
+            advance(10_000)
+            assertTrue(server.calls(LINK).isEmpty())
+        }
+    }
+
     @Test fun `logout fences a delayed JWT callback even on immediate same-user sign-in`() = handset {
         start()
         holdAuth = true

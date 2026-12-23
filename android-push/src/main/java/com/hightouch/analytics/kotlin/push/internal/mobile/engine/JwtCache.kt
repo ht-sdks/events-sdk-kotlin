@@ -7,7 +7,6 @@ import com.hightouch.analytics.kotlin.push.HightouchPushJwtRequestReason as Reas
 import com.hightouch.analytics.kotlin.push.internal.mobile.Base64Url
 import com.hightouch.analytics.kotlin.push.internal.mobile.MobileValidation
 import com.hightouch.analytics.kotlin.push.internal.mobile.api.jsonObjectOrNull
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -32,19 +31,30 @@ internal class JwtCache(
     private val handler: () -> HightouchPushAuthHandler?,
     private val report: (String) -> Unit,
 ) {
-    private class ExpiryRefresh(val token: String, val work: Deferred<Unit>)
+    private class Prompt(val answer: CompletableDeferred<String?>, val work: Deferred<Unit>)
 
     private class Slot(val owner: SessionKey? = null) {
-        val token = AtomicReference<String?>()
-        var refresh: ExpiryRefresh? = null // Guarded by this slot.
+        @Volatile var token: String? = null
+        var pending: Prompt? = null
+
+        // Change the token and detach its prompt together. Resume callers outside the lock.
+        fun replace(value: String?, rejecting: String? = null) {
+            val previous = synchronized(this) {
+                if (rejecting != null && token != rejecting) return
+                token = value
+                pending.also { pending = null }
+            }
+            previous?.answer?.complete(null)
+        }
     }
 
     @Volatile private var session: Slot? = null
 
     @Synchronized
     fun clear() {
-        session?.token?.set(null)
+        val previous = session
         session = null
+        previous?.replace(null)
     }
 
     @Synchronized
@@ -53,6 +63,7 @@ internal class JwtCache(
             return Slot()
         }
         session?.let { if (it.owner == snapshot.session) return it }
+        clear()
         return Slot(snapshot.session).also { session = it }
     }
 
@@ -64,7 +75,7 @@ internal class JwtCache(
         val snapshot = host.consentSnapshot()
         val entry = slot(snapshot, userId)
         if (entry.owner == null) return false
-        entry.token.set(jwt)
+        entry.replace(jwt)
         return entry === session
     }
 
@@ -88,42 +99,52 @@ internal class JwtCache(
             if (!current()) return null
             if (supplied != null) {
                 if (!MobileValidation.jwt(supplied)) return null
-                entry.token.set(supplied)
+                if (entry.token != supplied) entry.replace(supplied)
             }
-            val token = entry.token.get()
+            val token = entry.token
             return when {
                 token == null -> if (askIfMissing) request(Reason.Initial, null) else null
-                expiring(token) -> refreshExpiring(token)
+                expiring(token) -> request(Reason.Expiring, token)
                 else -> token
             }
         }
 
-        private suspend fun refreshExpiring(token: String): String? {
-            if (entry.owner == null) return request(Reason.Expiring, token)
-
-            // Match the exact cached token, as in request's compareAndSet. An older caller
-            // must never replace a refresh already in progress for a newer token.
-            val work = synchronized(entry) {
-                val pending = entry.refresh
-                when {
-                    entry.token.get() !== token -> null
-                    pending != null && pending.token === token -> pending.work
-                    else -> startExpiryRefresh(token)
-                }
+        private suspend fun request(reason: Reason, previous: String?, rejected: String? = null): String? {
+            if (handler() == null) return previous
+            if (entry.owner == null) {
+                // Other profiles have a call-local token and follow the caller's cancellation.
+                val answer = CompletableDeferred<String?>(scope.coroutineContext[Job])
+                val value = ask(reason, answer, rejected)
+                if (!current()) return null
+                if (value != null) entry.replace(value)
+                return entry.token
             }
-            work?.await()
-            return if (current()) entry.token.get() else null
+
+            val work = synchronized(entry) {
+                if (!current()) return null
+                if (entry.token !== previous) return entry.token
+                entry.pending?.work ?: startRequest(reason, rejected)
+            }
+            work.await()
+            return if (current()) entry.token else null
         }
 
-        // Share the engine's lifetime, not the first caller's. Start outside the slot lock.
-        private fun startExpiryRefresh(token: String): Deferred<Unit> {
+        // Publish the engine-owned request under the lock. The first await starts it outside the lock.
+        private fun startRequest(reason: Reason, rejected: String?): Deferred<Unit> {
+            val answer = CompletableDeferred<String?>()
             val work = scope.async(start = CoroutineStart.LAZY) {
-                if (current() && entry.token.get() === token) request(Reason.Expiring, token)
+                val value = ask(reason, answer, rejected)
+                synchronized(entry) {
+                    if (entry.pending?.answer === answer) {
+                        entry.pending = null
+                        if (value != null && current()) entry.token = value
+                    }
+                }
             }
-            entry.refresh = ExpiryRefresh(token, work)
+            entry.pending = Prompt(answer, work)
             work.invokeOnCompletion {
                 synchronized(entry) {
-                    if (entry.refresh?.work === work) entry.refresh = null
+                    if (entry.pending?.work === work) entry.pending = null
                 }
             }
             return work
@@ -131,18 +152,15 @@ internal class JwtCache(
 
         override suspend fun refresh(error: JwtError, rejected: String?): String? {
             if (!current()) return null
-            val cached = entry.token.get()
-            if (cached == rejected) entry.token.compareAndSet(cached, null)
+            if (rejected != null) entry.replace(null, rejecting = rejected)
             if (refreshed) return null
             refreshed = true
             // A setter may already have replaced the rejected JWT while the request was in flight.
-            val replacement = entry.token.get() ?: request(Reason.Rejected(error), null, rejected)
+            val replacement = entry.token ?: request(Reason.Rejected(error), null, rejected)
             return replacement?.takeUnless { it == rejected }
         }
 
-        private suspend fun request(reason: Reason, previous: String?, rejected: String? = null): String? {
-            if (handler() == null) return previous
-            val answer = CompletableDeferred<String?>(scope.coroutineContext[Job])
+        private suspend fun ask(reason: Reason, answer: CompletableDeferred<String?>, rejected: String?): String? {
             val value = try {
                 withTimeoutOrNull(10_000) {
                     postMain {
@@ -161,11 +179,7 @@ internal class JwtCache(
             } finally {
                 answer.cancel()
             }
-            if (!current()) return null
-            if (value != null && value != rejected && MobileValidation.jwt(value)) {
-                entry.token.compareAndSet(previous, value)
-            }
-            return entry.token.get()
+            return value?.takeIf { it != rejected && MobileValidation.jwt(it) }
         }
     }
 

@@ -63,7 +63,9 @@ class JwtCacheTest {
         val f = ConsentFixture(this).apply { session(); answer = {} }
         val jwt = "h.${Base64Url.encode("""{"exp":120}""".encodeToByteArray())}.s"
         assertTrue(f.cache.setJwt("U", jwt))
-        val reads = List(8) { async { f.cache.profile(f.state, "U", null).initial() } }
+        val reads = List(8) { i ->
+            async { f.cache.profile(f.state, "U", if (i % 2 == 0) null else jwt).initial() }
+        }
         runCurrent()
         assertEquals(listOf(Reason.Expiring), f.reasons)
         reads.first().cancel()
@@ -140,12 +142,74 @@ class JwtCacheTest {
     }
 
     @Test
+    fun linkAndProfileShareTheInitialPromptEvenIfTheFirstCallerCancels() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val first = async { f.cache.profile(f.state, "U", null).initial() }
+        val link = async { f.cache.link(f.state).initial() }
+        runCurrent()
+        assertEquals(listOf(Reason.Initial), f.reasons)
+        first.cancel()
+        runCurrent()
+        f.callbacks.single().onJwt("shared.jwt.value")
+        assertEquals("shared.jwt.value", link.await())
+        assertEquals("shared.jwt.value", f.cache.link(f.state).initial())
+    }
+
+    @Test
+    fun concurrentRejectionsNeverRestoreTheRejectedJwt() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val token = "rejected.jwt.value"
+        f.cache.setJwt("U", token)
+        val attempts = List(2) { f.cache.link(f.state) }
+        val retries = attempts.map { async { it.refresh(Error.EXPIRED, token) } }
+        runCurrent()
+        assertEquals(Reason.Rejected(Error.EXPIRED), f.reasons.single())
+        f.callbacks.single().onJwt(token)
+        retries.forEach { assertNull(it.await()) }
+        assertNull(f.cache.link(f.state).initial(askIfMissing = false))
+    }
+
+    @Test
+    fun clearingSessionReleasesWaitersBeforeAnyCallback() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val first = async { f.cache.link(f.state).initial() }
+        runCurrent()
+        f.cache.clear()
+        f.state = f.state.copy(sessionId = "new session")
+        val second = async { f.cache.link(f.state).initial() }
+        runCurrent()
+        assertTrue(first.isCompleted)
+        assertNull(first.await())
+        f.callbacks.first().onJwt("old.jwt.value")
+        runCurrent()
+        assertFalse(second.isCompleted)
+        f.callbacks.last().onJwt("new.jwt.value")
+        assertEquals("new.jwt.value", second.await())
+    }
+
+    @Test
+    fun otherProfilesKeepIndependentPrompts() = runTest {
+        val f = ConsentFixture(this).apply { session(); answer = {} }
+        val reads = List(2) { async { f.cache.profile(f.state, "P", null).initial() } }
+        runCurrent()
+        assertEquals(listOf("P", "P"), f.subjects)
+        f.cache.setJwt("U", "session.jwt.value")
+        runCurrent()
+        assertTrue(reads.none { it.isCompleted })
+        f.callbacks.forEachIndexed { i, callback -> callback.onJwt("profile.jwt.$i") }
+        assertEquals(listOf("profile.jwt.0", "profile.jwt.1"), reads.map { it.await() })
+        assertEquals("session.jwt.value", f.cache.link(f.state).initial())
+    }
+
+    @Test
     fun setterWinsOverLateCallbackAndLateRejection() = runTest {
         val f = ConsentFixture(this).apply { session(); answer = {} }
         val attempt = f.cache.link(f.state)
         val initial = async { attempt.initial() }
         runCurrent()
         assertTrue(f.cache.setJwt("U", "new.jwt.value"))
+        runCurrent()
+        assertTrue(initial.isCompleted)
         f.callbacks.single().onJwt("stale.jwt.value")
         assertEquals("new.jwt.value", initial.await())
         assertEquals("new.jwt.value", attempt.refresh(Error.EXPIRED, "old.jwt.value"))

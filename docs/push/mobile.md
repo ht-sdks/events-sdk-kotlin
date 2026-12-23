@@ -133,11 +133,14 @@ that user. The SDK stops waiting at its deadline but doesn't cancel your app's
 request. Use a shorter deadline and a client that cancels the underlying HTTP call
 when its coroutine is cancelled. Don't log tokens, response bodies or parse errors.
 
-The SDK can ask initially, near expiry or after rejection. Concurrent
-requests for the signed-in user share a pending refresh when they use the same
-expiring cached JWT. Supply a new token after rejection. Allow for a single
-refresh and retry, and handle repeated
-notifications. `onAuthenticationFailed` distinguishes `REJECTED` from
+The SDK can ask initially, near expiry or after rejection. Concurrent link and
+profile calls for the signed-in user share a pending request for the same cached
+JWT or for an initial token. Cancelling one caller leaves the others waiting.
+Calling `setJwt` with a valid token for that user releases them immediately.
+Logout and wipe stop waiting and ignore late replies.
+
+Supply a new token after rejection. Allow for a single refresh and retry, and
+handle repeated notifications. `onAuthenticationFailed` distinguishes `REJECTED` from
 `ACCEPTED_WITH_WARNING` for the specific link, subscription read or update; a warning
 isn't a reason to repeat a completed write.
 
