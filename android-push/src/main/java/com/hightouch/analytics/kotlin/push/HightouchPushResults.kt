@@ -26,17 +26,11 @@ sealed class HightouchPushLinkState {
         override fun toString(): String = "Unavailable(reason=$reason)"
     }
 
-    object RegistrationRequired : HightouchPushLinkState() {
-        override fun toString(): String = "RegistrationRequired"
-    }
+    data object RegistrationRequired : HightouchPushLinkState()
 
-    object Guest : HightouchPushLinkState() {
-        override fun toString(): String = "Guest"
-    }
+    data object Guest : HightouchPushLinkState()
 
-    object Unlinking : HightouchPushLinkState() {
-        override fun toString(): String = "Unlinking"
-    }
+    data object Unlinking : HightouchPushLinkState()
 
     class Pending(val userId: String, val error: HightouchPushJwtError? = null) : HightouchPushLinkState() {
         override fun equals(other: Any?): Boolean =
@@ -79,13 +73,9 @@ sealed class HightouchPushIdentifyResult {
      * about the validity of a JWT supplied to this call. See [HightouchPush.linkState] for
      * the verification status of the original link.
      */
-    object ReusedLink : HightouchPushIdentifyResult() {
-        override fun toString(): String = "ReusedLink"
-    }
+    data object ReusedLink : HightouchPushIdentifyResult()
 
-    object RegistrationRequired : HightouchPushIdentifyResult() {
-        override fun toString(): String = "RegistrationRequired"
-    }
+    data object RegistrationRequired : HightouchPushIdentifyResult()
 
     class AuthenticationFailed(val error: HightouchPushJwtError) : HightouchPushIdentifyResult() {
         override fun equals(other: Any?): Boolean = other is AuthenticationFailed && error == other.error
@@ -100,9 +90,7 @@ sealed class HightouchPushIdentifyResult {
     }
 
     /** A newer identity request took precedence. */
-    object Superseded : HightouchPushIdentifyResult() {
-        override fun toString(): String = "Superseded"
-    }
+    data object Superseded : HightouchPushIdentifyResult()
 
     class Unavailable(val reason: HightouchPushUnavailableReason) : HightouchPushIdentifyResult() {
         override fun equals(other: Any?): Boolean = other is Unavailable && reason == other.reason
@@ -113,21 +101,13 @@ sealed class HightouchPushIdentifyResult {
 
 /** Outcome of deleting the Mobile installation. New cases may be added. */
 sealed class HightouchPushDataDeletionStatus {
-    object NotRequested : HightouchPushDataDeletionStatus() {
-        override fun toString(): String = "NotRequested"
-    }
+    data object NotRequested : HightouchPushDataDeletionStatus()
 
-    object Pending : HightouchPushDataDeletionStatus() {
-        override fun toString(): String = "Pending"
-    }
+    data object Pending : HightouchPushDataDeletionStatus()
 
-    object Confirmed : HightouchPushDataDeletionStatus() {
-        override fun toString(): String = "Confirmed"
-    }
+    data object Confirmed : HightouchPushDataDeletionStatus()
 
-    object NoServerRecord : HightouchPushDataDeletionStatus() {
-        override fun toString(): String = "NoServerRecord"
-    }
+    data object NoServerRecord : HightouchPushDataDeletionStatus()
 
     class Failed(val reason: String) : HightouchPushDataDeletionStatus() {
         override fun equals(other: Any?): Boolean = other is Failed && reason == other.reason

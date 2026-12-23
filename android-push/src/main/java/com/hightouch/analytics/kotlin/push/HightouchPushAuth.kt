@@ -34,13 +34,9 @@ fun interface HightouchPushJwtCallback {
 
 /** Why the SDK needs a JWT. New cases may be added. */
 sealed class HightouchPushJwtRequestReason {
-    object Initial : HightouchPushJwtRequestReason() {
-        override fun toString(): String = "Initial"
-    }
+    data object Initial : HightouchPushJwtRequestReason()
 
-    object Expiring : HightouchPushJwtRequestReason() {
-        override fun toString(): String = "Expiring"
-    }
+    data object Expiring : HightouchPushJwtRequestReason()
 
     class Rejected(val error: HightouchPushJwtError) : HightouchPushJwtRequestReason() {
         override fun equals(other: Any?): Boolean = other is Rejected && error == other.error
