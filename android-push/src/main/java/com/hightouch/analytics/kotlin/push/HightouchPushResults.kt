@@ -63,6 +63,10 @@ sealed class HightouchPushIdentifyResult {
         val verified: Boolean,
         val warning: HightouchPushJwtError? = null,
     ) : HightouchPushIdentifyResult() {
+        init {
+            require(!verified || warning == null) { "A verified link cannot carry a JWT warning" }
+        }
+
         override fun equals(other: Any?): Boolean =
             other is Linked && verified == other.verified && warning == other.warning
 

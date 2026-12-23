@@ -1,8 +1,9 @@
 package com.hightouch.analytics.kotlin.push
 
 /**
- * Application-scoped callbacks delivered on the main thread. The SDK holds the handler
- * strongly. All callbacks are optional.
+ * Application-scoped authentication and installation lifecycle callbacks. The SDK holds
+ * the handler strongly and delivers callbacks on the main thread. Implement only the
+ * callbacks you need, e.g. [onDataDeletionStatusChanged] without a JWT provider.
  */
 interface HightouchPushAuthHandler {
     /**
@@ -22,6 +23,7 @@ interface HightouchPushAuthHandler {
     /** The installation lost its identity. Call identify again to re-establish the link. */
     fun onInstallationReset(reason: HightouchPushInstallationResetReason) {}
 
+    /** Reports progress and completion of the asynchronous installation wipe. */
     fun onDataDeletionStatusChanged(status: HightouchPushDataDeletionStatus) {}
 }
 

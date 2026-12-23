@@ -4,6 +4,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 enum class HightouchPushSubscriptionStatus { SUBSCRIBED, UNSUBSCRIBED }
 
+/** Identity of the session that issued a version. Only external imports are unbound. */
+internal interface ConsentBinding
+
 /** A consent snapshot. Pass its [version] back when saving the choice the user made. */
 class HightouchPushSubscription(
     val topicId: String,
@@ -34,7 +37,7 @@ class HightouchPushSubscription(
  */
 class HightouchPushConsentVersion private constructor(
     @get:JvmSynthetic internal val rawValue: String,
-    @get:JvmSynthetic internal val binding: Any?,
+    @get:JvmSynthetic internal val binding: ConsentBinding?,
 ) {
     private val used = AtomicBoolean()
 
@@ -54,7 +57,7 @@ class HightouchPushConsentVersion private constructor(
 
         // An internal constructor would still let Java callers supply an arbitrary binding.
         @JvmSynthetic
-        internal operator fun invoke(rawValue: String, binding: Any? = null): HightouchPushConsentVersion =
+        internal fun issued(rawValue: String, binding: ConsentBinding): HightouchPushConsentVersion =
             HightouchPushConsentVersion(rawValue, binding)
     }
 }

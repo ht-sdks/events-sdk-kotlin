@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -33,9 +34,30 @@ class HightouchPushPublicTypesTest {
     @Test
     fun jwtErrorsExposeTheApiCodes() {
         assertEquals(
-            setOf("jwt_missing", "jwt_invalid", "jwt_expired", "jwt_subject_mismatch", "verification_unavailable"),
-            HightouchPushJwtError.entries.map { it.code }.toSet(),
+            mapOf(
+                HightouchPushJwtError.MISSING to "jwt_missing",
+                HightouchPushJwtError.INVALID to "jwt_invalid",
+                HightouchPushJwtError.EXPIRED to "jwt_expired",
+                HightouchPushJwtError.SUBJECT_MISMATCH to "jwt_subject_mismatch",
+                HightouchPushJwtError.VERIFICATION_UNAVAILABLE to "verification_unavailable",
+            ),
+            HightouchPushJwtError.entries.associateWith { it.code },
         )
+    }
+
+    @Test
+    fun verifiedLinksCannotCarryWarnings() {
+        assertThrows(IllegalArgumentException::class.java) { Identify.Linked(true, error) }
+        assertNull(Identify.Linked(false).warning)
+    }
+
+    @Test
+    fun unknownRegionsRemainExplicitAndUnsupported() {
+        assertEquals(MobileRegion.US_EAST_1, HightouchMobileRegion.AWS_US_EAST_1.supported)
+        assertEquals(MobileRegion.US_EAST_2, HightouchMobileRegion.fromRawValue("aws-us-east-2").supported)
+        val invalid = HightouchMobileRegion.fromRawValue("unknown")
+        assertEquals("unknown", invalid.rawValue)
+        assertNull(invalid.supported)
     }
 
     private fun failure() = HightouchPushAuthFailure(
@@ -80,16 +102,16 @@ class HightouchPushPublicTypesTest {
 
     @Test
     fun versionsKeepTheirOpaqueBindingInternal() {
-        val binding = Any()
-        val issued = HightouchPushConsentVersion(rawValue = raw, binding = binding)
+        val binding = object : ConsentBinding {}
+        val issued = HightouchPushConsentVersion.issued(raw, binding)
         val external = HightouchPushConsentVersion.fromExternal(raw)
         assertSame(binding, issued.binding)
         assertNull(external.binding)
-        assertEquals(external, HightouchPushConsentVersion(raw))
+        assertEquals(external, HightouchPushConsentVersion.fromExternal(raw))
         assertEquals(raw, external.rawValue)
-        assertEquals(issued, HightouchPushConsentVersion(raw, binding))
+        assertEquals(issued, HightouchPushConsentVersion.issued(raw, binding))
         assertNotEquals(issued, external)
-        assertNotEquals(issued, HightouchPushConsentVersion(raw, Any()))
+        assertNotEquals(issued, HightouchPushConsentVersion.issued(raw, object : ConsentBinding {}))
         assertNotEquals(external, HightouchPushConsentVersion.fromExternal("other"))
         assertTrue(issued.javaClass.constructors.all { it.isSynthetic })
         assertFalse(issued.javaClass.methods.any { it.name.startsWith("getRawValue") && !it.isSynthetic })
