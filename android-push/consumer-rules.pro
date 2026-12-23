@@ -14,3 +14,8 @@
 -keepclasseswithmembers class com.hightouch.analytics.kotlin.push.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# WorkManager persists this name across upgrades and constructs the worker reflectively.
+-keep class com.hightouch.analytics.kotlin.push.internal.mobile.MobileSafetyWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
