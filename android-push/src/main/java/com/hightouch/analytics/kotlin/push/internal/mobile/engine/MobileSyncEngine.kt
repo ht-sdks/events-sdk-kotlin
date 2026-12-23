@@ -311,8 +311,7 @@ internal class MobileSyncEngine(
                 return
             }
             if (op == REGISTER && credential == null) {
-                val id = UUID.randomUUID().toString()
-                val fresh = InstallationCredential.mint(id, id, now)
+                val fresh = InstallationCredential.mint(now)
                 if (!installations.write(fresh)) { resolved = false; return }
                 credential = fresh
             }
@@ -462,7 +461,9 @@ internal class MobileSyncEngine(
     }
 
     override fun consentSnapshot(): ConsentSnapshot = with(state) {
-        ConsentSnapshot(env, 0, userSeq, user?.let { userSeq.toString() }, user, deviceId, credential,
+        ConsentSnapshot(env, engineGeneration = 0, identityEpoch = userSeq,
+            sessionId = user?.let { userSeq.toString() }, userId = user,
+            deviceId = deviceId, credential = credential,
             guestLinkVersion = server?.linkVersion?.takeIf { user == null && !unlinking && !wipe },
             enabled = enabled, collectionEnabled = collect, credentialReady = ready.isCompleted,
             credentialInaccessible = !resolved || !durable, wipePending = wipe, logoutPending = unlinking,

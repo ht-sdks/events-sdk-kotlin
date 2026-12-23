@@ -20,6 +20,7 @@ import com.hightouch.analytics.kotlin.push.internal.mobile.engine.MobileAcceptan
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.MobileAcceptanceHarness.Companion.ROTATED
 import com.hightouch.analytics.kotlin.push.internal.mobile.engine.MobileAcceptanceHarness.Companion.TOPIC
 import com.hightouch.analytics.kotlin.push.internal.mobile.installation.CredentialResult
+import com.hightouch.analytics.kotlin.push.internal.mobile.installation.InstallationCredential
 import kotlin.random.Random
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -704,14 +705,15 @@ class MobileAcceptanceTest {
     @Test fun `invalid installation cannot silently reclaim a token or revive the retired user`() = handset {
         start()
         result(identify("A"))
-        val old = state.deviceId
+        val old = (installations.read() as CredentialResult.Found).credential
         device.revoked = true
         turn { rotate() }
         assertEquals(listOf(Reset.INVALID_CREDENTIAL), resets)
         assertNull(state.user)
         assertEquals(1, server.calls(REGISTER).size)
         turn { rotate("fresh-token") }
-        assertNotEquals(old, state.deviceId)
+        assertNotEquals(old.deviceId, state.deviceId)
+        assertFalse(old.sameSecret((installations.read() as CredentialResult.Found).credential))
         assertEquals("guest", device.state)
         assertEquals("fresh-token", device.token)
     }
@@ -719,11 +721,12 @@ class MobileAcceptanceTest {
     @Test fun `state loss with a surviving credential defaults to guest and detaches the old user`() = handset {
         start()
         result(identify("A"))
-        val id = state.deviceId
+        val saved = (installations.read() as CredentialResult.Found).credential
         files.delete("${env.key}/state.json")
         providerToken = null
         start()
-        assertEquals(id, state.deviceId)
+        assertEquals(saved.deviceId, state.deviceId)
+        assertTrue(saved.matches((installations.read() as CredentialResult.Found).credential))
         assertEquals("guest", device.state)
         assertEquals(Link.Guest, state.linkState)
         assertEquals(1, server.calls(REGISTER).size)
@@ -778,9 +781,16 @@ class MobileAcceptanceTest {
         turn { wipe() }
         assertTrue(original.revoked)
         assertEquals(Deletion.Pending, disk.deletionStatus)
+        // Simulate an upgrade with an old credential and a pending wipe on disk.
+        val saved = (installations.read() as CredentialResult.Found).credential
+        val legacy = saved.plaintext().decodeToString().dropLast(1) + ""","generation":"${saved.deviceId}"}"""
+        val restored = (InstallationCredential.parse(legacy.encodeToByteArray()) as CredentialResult.Found).credential
+        assertTrue(installations.delete())
+        assertTrue(installations.write(restored))
         start()
         advance(60_000)
         val deletes = server.calls(WIPE)
+        assertTrue(deletes.all { saved.matches(requireNotNull(it.request.credential)) })
         assertEquals(listOf("applied", "duplicate"), deletes.map { it.answer?.outcome })
         assertEquals(1, deletes.map { it.key }.distinct().size)
         assertEquals(1, deletes.map { it.digest }.distinct().size)
