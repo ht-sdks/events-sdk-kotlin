@@ -4,7 +4,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.hightouch.analytics.kotlin.android.Analytics
 import com.hightouch.analytics.kotlin.core.InternalHightouchApi
 import com.hightouch.analytics.kotlin.push.*
+import com.hightouch.analytics.kotlin.push.HightouchPushDataDeletionStatus as Deletion
 import com.hightouch.analytics.kotlin.push.HightouchPushIdentifyResult as Identify
+import com.hightouch.analytics.kotlin.push.HightouchPushJwtRequestReason as JwtReason
+import com.hightouch.analytics.kotlin.push.HightouchPushLinkState as LinkState
 import com.hightouch.analytics.kotlin.push.HightouchPushSubscriptionResult as Consent
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -33,10 +36,10 @@ class MobileCatalogTest {
     private val auth = object : HightouchPushAuthHandler {
         override fun onJwtRequested(
             userId: String,
-            reason: HightouchPushJwtRequestReason,
+            reason: JwtReason,
             callback: HightouchPushJwtCallback,
         ) {
-            requested.set(reason.javaClass.simpleName)
+            requested.set(reason.controllerLabel())
             callback.onJwt(refresh.getAndSet(null)?.takeIf { it.first == userId }?.second)
         }
 
@@ -97,6 +100,71 @@ class MobileCatalogTest {
         }
     }
 
+    private fun JwtReason.controllerLabel(): String = when (this) {
+        JwtReason.Initial -> "Initial"
+        JwtReason.Expiring -> "Expiring"
+        is JwtReason.Rejected -> "Rejected"
+    }
+
+    private fun Deletion.controllerLabel(): String = when (this) {
+        Deletion.NotRequested -> "NotRequested"
+        Deletion.Pending -> "Pending"
+        Deletion.Confirmed -> "Confirmed"
+        Deletion.NoServerRecord -> "NoServerRecord"
+        is Deletion.Failed -> "Failed"
+        is Deletion.Unavailable -> "Unavailable"
+    }
+
+    private fun JSONObject.putLinkState(state: LinkState) {
+        when (state) {
+            is LinkState.Unavailable -> put("state", "Unavailable")
+            LinkState.RegistrationRequired -> put("state", "RegistrationRequired")
+            LinkState.Guest -> put("state", "Guest")
+            LinkState.Unlinking -> put("state", "Unlinking")
+            is LinkState.Pending -> put("state", "Pending")
+            is LinkState.Linked -> put("state", "Linked").put("linkVerified", state.verified)
+        }
+    }
+
+    private fun JSONObject.putIdentify(value: Identify) {
+        when (value) {
+            is Identify.Linked -> put("result", "Linked")
+                .put("verified", value.verified).put("warning", value.warning?.code)
+            // Only linkVerified describes the existing link; this call verified nothing.
+            Identify.ReusedLink -> put("result", "ReusedLink")
+            Identify.RegistrationRequired -> put("result", "RegistrationRequired")
+            is Identify.AuthenticationFailed -> put("result", "AuthenticationFailed").put("code", value.error.code)
+            is Identify.Deferred -> put("result", "Deferred").put("reason", value.reason)
+            Identify.Superseded -> put("result", "Superseded")
+            is Identify.Unavailable -> put("result", "Unavailable").put("reason", value.reason.name)
+        }
+    }
+
+    private fun JSONObject.putConsent(value: Consent, save: String) {
+        fun subscription(label: String, snapshot: HightouchPushSubscription) {
+            versions[save] = snapshot.version
+            put("result", label).put("status", snapshot.status.name).put("source", snapshot.source.name)
+        }
+        when (value) {
+            is Consent.Loaded -> subscription("Loaded", value.subscription)
+            is Consent.Prepared -> {
+                versions[save] = value.version
+                put("result", "Prepared")
+            }
+            is Consent.Saved -> subscription("Saved", value.subscription)
+            is Consent.SavedUnverified -> put("result", "SavedUnverified").put("warning", value.warning?.code)
+            is Consent.NeedsVersion -> put("result", "NeedsVersion").put("reason", value.reason.name)
+            Consent.StaleConsent -> put("result", "StaleConsent")
+            is Consent.Indeterminate -> put("result", "Indeterminate")
+            Consent.NotGuest -> put("result", "NotGuest")
+            is Consent.AuthenticationFailed -> put("result", "AuthenticationFailed").put("code", value.error.code)
+            is Consent.Unavailable -> put("result", "Unavailable").put("reason", value.reason.name)
+            is Consent.Deferred -> put("result", "Deferred").put("reason", value.reason)
+            is Consent.Rejected -> put("result", "Rejected").put("code", value.code)
+            Consent.Superseded -> put("result", "Superseded")
+        }
+    }
+
     private suspend fun execute(c: JSONObject): JSONObject {
         val result = JSONObject()
         val user = c.optString("user")
@@ -104,28 +172,7 @@ class MobileCatalogTest {
         val jwt = if (c.has("jwt")) c.getString("jwt") else null
         val version = versions[c.optString("slot", "current")]
         fun choice() = HightouchPushSubscriptionStatus.valueOf(c.getString("choice"))
-        fun consent(value: Consent) {
-            result.put("result", value.javaClass.simpleName)
-            val subscription = when (value) {
-                is Consent.Loaded -> value.subscription
-                is Consent.Saved -> value.subscription
-                else -> null
-            }
-            val saved = subscription?.version ?: (value as? Consent.Prepared)?.version
-            if (saved != null) versions[c.optString("save", "current")] = saved
-            subscription?.let {
-                result.put("status", it.status.name).put("source", it.source.name)
-            }
-            when (value) {
-                is Consent.AuthenticationFailed -> result.put("code", value.error.code)
-                is Consent.Rejected -> result.put("code", value.code)
-                is Consent.SavedUnverified -> result.put("warning", value.warning?.code)
-                is Consent.NeedsVersion -> result.put("reason", value.reason.name)
-                is Consent.Deferred -> result.put("reason", value.reason)
-                is Consent.Unavailable -> result.put("reason", value.reason.name)
-                else -> Unit
-            }
-        }
+        fun consent(value: Consent) = result.putConsent(value, c.optString("save", "current"))
 
         when (c.getString("op")) {
             "init" -> {
@@ -139,16 +186,7 @@ class MobileCatalogTest {
             "signIn" -> HightouchPush.identify(user)
             "identify" -> {
                 if (c.has("refresh")) refresh.set(user to c.getString("refresh"))
-                val value = HightouchPush.identify(user, jwt = jwt)
-                result.put("result", value.javaClass.simpleName)
-                when (value) {
-                    is Identify.Linked -> result.put("verified", value.verified).put("warning", value.warning?.code)
-                    Identify.ReusedLink -> Unit // Only linkVerified below describes the existing link.
-                    is Identify.AuthenticationFailed -> result.put("code", value.error.code)
-                    is Identify.Deferred -> result.put("reason", value.reason)
-                    is Identify.Unavailable -> result.put("reason", value.reason.name)
-                    else -> Unit
-                }
+                result.putIdentify(HightouchPush.identify(user, jwt = jwt))
             }
             "setJwt" -> HightouchPush.setJwt(user, requireNotNull(jwt))
             "logout" -> HightouchPush.logout()
@@ -168,13 +206,11 @@ class MobileCatalogTest {
             "status" -> Unit
             else -> error("Unknown catalog operation")
         }
-        val state = HightouchPush.linkState
-        result.put("state", state.javaClass.simpleName)
-        result.put("linkVerified", (state as? HightouchPushLinkState.Linked)?.verified)
+        result.putLinkState(HightouchPush.linkState)
         result.put("user", HightouchPush.userId)
         result.put("enabled", analytics.enabled)
         result.put("collection", HightouchPush.isDataCollectionEnabled)
-        result.put("deletion", HightouchPush.dataDeletionStatus.javaClass.simpleName)
+        result.put("deletion", HightouchPush.dataDeletionStatus.controllerLabel())
         result.put("requested", requested.get()).put("failure", failure.get())
         result.put("diagnostics", JSONObject(HightouchPush.mobileDiagnostics))
         return result

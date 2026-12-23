@@ -7,9 +7,10 @@ plugins {
 // push project is a test dependency only: it cannot satisfy a missing 0.2.0 client symbol.
 def binary = providers.gradleProperty('pushCompatBinary').isPresent()
 def ambiguous = providers.gradleProperty('pushCompatAmbiguous').isPresent()
-if (binary || ambiguous) {
+def qa = providers.gradleProperty('pushCompatQa').isPresent()
+if (binary || ambiguous || qa) {
     // Never reuse incremental compilation outputs from the current-SDK source check.
-    layout.buildDirectory.set(file(binary ? 'build/binary' : 'build/ambiguous'))
+    layout.buildDirectory.set(file(binary ? 'build/binary' : qa ? 'build/qa' : 'build/ambiguous'))
 }
 
 android {
@@ -27,6 +28,9 @@ android {
         main.java.srcDirs = binary ? ['src/legacy/java'] : ['src/legacy/java', 'src/current/java']
         if (ambiguous) {
             main.java.srcDir 'src/ambiguous/java'
+        }
+        if (qa) {
+            main.java.srcDir 'src/qa/java'
         }
         if (binary) {
             test.java.srcDir 'src/binaryTest/java'

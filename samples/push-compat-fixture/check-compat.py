@@ -88,12 +88,30 @@ def api(work):
 
 
 def references():
-    gradle(FIXTURE + "assembleDebug")
+    # The external catalog host opts in to the same three calls as QaReferences.kt.
+    gradle("-PpushE2E", FIXTURE + "assembleDebug", ":samples:push-e2e-host:compileDebugAndroidTestKotlin")
     invalid = gradle("-PpushCompatAmbiguous", FIXTURE + "compileDebugKotlin", expect_failure=True)
     errors = re.findall(r"UntypedReferences\.kt:(\d+):.*ambigu", invalid.stdout, re.IGNORECASE)
     if not invalid.returncode or len(set(errors)) != 2:
         raise SystemExit("Expected ambiguity for both untyped references:\n" + invalid.stdout)
     print("Typed references and map compile; both untyped references are ambiguous as documented.")
+
+    invalid = gradle("-PpushCompatQa", FIXTURE + "compileDebugKotlin", expect_failure=True)
+    source = (HERE / "src/qa/java/QaReferences.kt").read_text().splitlines()
+    calls = {"setMobileBaseUrlOverride", "mobileDiagnostics", "mobileHealthCheck"}
+    message = ("This API is for Hightouch SDK modules only. "
+               "Apps using the push SDK should call HightouchPush instead.")
+    # Match the exact error at each call, not just a failed build or three errors on one API.
+    call_sites = {i: call for i, line in enumerate(source, 1) for call in calls if f".{call}" in line}
+    errors = re.findall(r"^e: .*", invalid.stdout, re.MULTILINE)
+    rejected = set()
+    for error in errors:
+        match = re.fullmatch(r"e: (?:.*[/\\])?QaReferences\.kt:(\d+):\d+ (.*)", error)
+        if match and match[2] == message:
+            rejected.add(call_sites.get(int(match[1])))
+    if not invalid.returncode or len(errors) != len(calls) or rejected != calls:
+        raise SystemExit("Expected one InternalHightouchApi error per QA call:\n" + invalid.stdout)
+    print("All three QA calls compile with opt-in and require it from ordinary Kotlin consumers.")
 
 
 if __name__ == "__main__":
