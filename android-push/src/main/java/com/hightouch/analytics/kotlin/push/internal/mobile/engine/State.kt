@@ -75,13 +75,22 @@ internal data class State(
     val rejectedMetadata: String? = null,
     val authBlock: HightouchPushJwtError? = null,
     val retryAt: Map<Pool, Long> = emptyMap(),
+    // Only a change of session can leave a previous association. A JWT upgrade also clears mine.
+    val previousAssociation: Boolean = false,
+    val unlinkRejected: Boolean = false,
 ) {
     val linked get() = user != null && mine != null && server?.linkState == LinkStatus.LINKED && server.linkRequestId == mine
     val ownsIntent get() = user != null && mine != null && server?.linkState == LinkStatus.LINK_PENDING && server.intentRequestId == mine
     val unknownInstallation get() = server == null && (probe || conflict)
-    val unlinking get() = user == null && deviceId != null &&
+    private val mayHaveAssociation get() = deviceId != null &&
         (server != null && server.linkState != LinkStatus.GUEST || inFlight?.op == LINK_INTENT ||
             inFlight?.op == REGISTER && inFlight.userSeq != null || unknownInstallation)
+    val unlinking get() = inFlight?.op == UNLINK || (user == null && mayHaveAssociation)
+
+    // With collection on, the next user's link intent detaches the old user.
+    fun requiresLogout(collection: Boolean) = !wipe &&
+        (unlinking || ((!collection || collectionOff) && previousAssociation && mayHaveAssociation))
+
     val linkState: Link get() = when {
         wipe -> Link.Unavailable(HightouchPushUnavailableReason.DELETION_PENDING)
         unlinking -> Link.Unlinking
@@ -99,7 +108,8 @@ internal data class State(
     }
 
     fun want(id: String?) = if (id == user) this else
-        copy(user = id, userSeq = userSeq + 1, mine = null, authBlock = null)
+        copy(user = id, userSeq = userSeq + 1, mine = null, authBlock = null,
+            previousAssociation = id != null && mayHaveAssociation)
 
     /** A receipt belongs to a past write, but its accompanying snapshot is current. Never
      * assign ownership from the receipt alone, even when the user signed back in as A. */
@@ -129,9 +139,15 @@ internal data class State(
             else -> server.tokenVersion + 1
         }
         val proven = write?.address?.takeIf { receipt && snapshot.tokenVersion == expected }
+        val owned = owner?.takeIf { it == mine || it == key }
+        // A local rejection applies only to that link version. Keep server rate limits intact.
+        val clearRejection = unlinkRejected && server?.linkVersion != snapshot.linkVersion
         return copy(
             server = snapshot, inFlight = null, probe = false, conflict = false,
-            mine = owner?.takeIf { it == mine || it == key },
+            mine = owned,
+            previousAssociation = previousAssociation && snapshot.linkState != LinkStatus.GUEST && owned == null,
+            retryAt = if (clearRejection) retryAt - Pool.SAFETY else retryAt,
+            unlinkRejected = unlinkRejected && !clearRejection,
             ack = proven ?: ack?.takeIf { server?.tokenVersion == snapshot.tokenVersion },
             ackAt = if (proven != null) now else ackAt,
         )
@@ -175,13 +191,16 @@ internal fun State.wait(pool: Pool, now: Long): Long =
  * Never rotate onto someone else's link while a switch is waiting for its hold budget. */
 internal fun State.next(address: Address?, now: Long, interval: Long, collection: Boolean = true): Operation? {
     val collect = collection && !collectionOff
+    val logout = requiresLogout(collection)
     val op = when {
         wipe && deviceId == null -> null
         inFlight?.op == WIPE -> WIPE // only an exact replay can recover a revocation receipt
+        // A token update cannot change the link version. Its lost reply need not delay logout.
+        logout && inFlight?.op == TOKEN && !conflict && server?.linkState == LinkStatus.LINKED -> UNLINK
         // Resolve uncertainty or a known stale version first. A routine refresh can wait.
         inFlight != null || conflict || unknownInstallation -> STATE
         wipe -> WIPE
-        user == null && server != null && server.linkState != LinkStatus.GUEST -> UNLINK
+        logout -> UNLINK
         probe -> STATE
         server == null -> if (address != null && collect) REGISTER else null
         !collect -> null

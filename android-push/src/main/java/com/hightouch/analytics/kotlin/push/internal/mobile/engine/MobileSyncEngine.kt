@@ -57,7 +57,7 @@ internal class MobileSyncEngine(
     @Volatile private var rejected = 0
     private val enabled get() = scope.isActive && host.enabled()
     private val collect get() = host.collection() && !state.collectionOff
-    val pending get() = state.let { it.wipe || it.unlinking }
+    val pending get() = state.let { it.wipe || it.requiresLogout(host.collection()) }
     val waitMillis get() = state.wait(Pool.SAFETY, clock())
     val credentialStatus get() = if (!resolved) "unavailable" else if (credential == null) "not_found" else "found"
     private val inboxFence get() = state.run {
@@ -183,6 +183,7 @@ internal class MobileSyncEngine(
     fun wipe(disableCollection: Boolean = true) = identity(null, wipe = true, disableCollection = disableCollection)
     fun collection(enabled: Boolean) {
         update { it.copy(collectionOff = !enabled) }
+        if (!enabled && pending && this.enabled) scope.launch { host.enqueue(true) }
         if (enabled) foreground() else wake()
     }
 
@@ -357,6 +358,7 @@ internal class MobileSyncEngine(
                     else -> error("Unexpected result for device request")
                 }
                 if (!update { it.accept(device, clock()) }) return false
+                if (s.unlinkRejected && !state.unlinkRejected) failures.remove(Pool.SAFETY)
                 if (op == LINK) synchronized(this) {
                     if (!state.linked || state.userSeq != s.userSeq) return true
                     // A replay can carry an older warning alongside a newer verified snapshot.
@@ -439,7 +441,7 @@ internal class MobileSyncEngine(
         }
         if (response.status == 409 && op != STATE) {
             if (!update { it.copy(inFlight = null, conflict = true) }) return false
-            return rejected == 1 || defer(op.pool, response)
+            return rejected == 1 || defer(op.pool, response, op)
         }
         // Keep the minted ID on a refused POST. A restart must retry registration, not
         // probe an unregistered credential and consequently discard the host's sign-in.
@@ -449,24 +451,30 @@ internal class MobileSyncEngine(
             op == LINK && response.code == "verification_unavailable" -> Pool.VERIFICATION
             else -> op.pool
         }
-        return defer(pool, response)
+        return defer(pool, response, op)
     }
 
-    private fun defer(pool: Pool, response: MobileResponse): Boolean {
+    private fun defer(pool: Pool, response: MobileResponse, op: Operation? = null): Boolean {
         val count = failures[pool] ?: 0
         failures[pool] = count + 1
         val backoff = minOf(300_000L, 1_000L shl count.coerceAtMost(9)) * Random.nextDouble(0.5, 1.0)
         val delay = maxOf(backoff.toLong(), (response.retryAfterSeconds ?: 0L).coerceIn(0, 86_400) * 1000)
-        return update { it.copy(retryAt = it.retryAt + (pool to clock() + delay)) }
+        return update {
+            val rejectedUnlink = op == UNLINK && response.status in 400..499 &&
+                response.status != 429 && response.retryAfterSeconds == null
+            it.copy(retryAt = it.retryAt + (pool to clock() + delay),
+                unlinkRejected = if (pool == Pool.SAFETY) rejectedUnlink else it.unlinkRejected)
+        }
     }
 
     override fun consentSnapshot(): ConsentSnapshot = with(state) {
+        val collection = host.collection()
         ConsentSnapshot(env, engineGeneration = 0, identityEpoch = userSeq,
             sessionId = user?.let { userSeq.toString() }, userId = user,
             deviceId = deviceId, credential = credential,
             guestLinkVersion = server?.linkVersion?.takeIf { user == null && !unlinking && !wipe },
-            enabled = enabled, collectionEnabled = collect, credentialReady = ready.isCompleted,
-            credentialInaccessible = !resolved || !durable, wipePending = wipe, logoutPending = unlinking,
+            enabled = enabled, collectionEnabled = collection && !collectionOff, credentialReady = ready.isCompleted,
+            credentialInaccessible = !resolved || !durable, wipePending = wipe, logoutPending = requiresLogout(collection),
             evidencePending = inFlight != null, linkPending = server?.linkState == LinkStatus.LINK_PENDING,
             standardLimited = wait(Pool.STANDARD, clock()) > 0, safetyLimited = wait(Pool.SAFETY, clock()) > 0)
     }
