@@ -54,6 +54,27 @@ open class Analytics protected constructor(
     internal var userInfo: UserInfo = UserInfo.defaultState(storage)
 
     private val userInfoLock = Any()
+    private val userInfoWriter = Mutex()
+    private var userInfoRevision = 0L
+    private var publishedRevision = 0L
+
+    // The dispatcher can start writes out of order. Serialize them without holding
+    // userInfoLock across a suspension, and skip any write a newer one overtook.
+    private fun setUserInfoLocked(value: UserInfo, onComplete: () -> Unit = {}): UserInfo {
+        userInfo = value
+        val revision = ++userInfoRevision
+        analyticsScope.launch(analyticsDispatcher) {
+            userInfoWriter.withLock {
+                synchronized(userInfoLock) {
+                    if (revision <= publishedRevision) return@withLock
+                    publishedRevision = revision
+                }
+                store.dispatch(UserInfo.Publish(value), UserInfo::class)
+            }
+            onComplete()
+        }
+        return value
+    }
 
     private val dataCollectionPersistMutex = Mutex()
 
@@ -161,8 +182,16 @@ open class Analytics protected constructor(
         // Setup store
         analyticsScope.launch(analyticsDispatcher) {
             store.also {
-                // load memory with initial value
-                it.provide(userInfo)
+                // Observe direct store writes before dispatch returns. Never feed an SDK
+                // notification back into the cache after a newer identify or reset.
+                it.subscribe(this@Analytics, UserInfo::class, queue = Dispatchers.Unconfined) { updated ->
+                    if (updated.fromAnalytics) return@subscribe
+                    synchronized(userInfoLock) {
+                        userInfo = updated.copy()
+                        publishedRevision = ++userInfoRevision
+                    }
+                }
+                it.provide(userInfo.copy())
                 it.provide(System.defaultState(configuration, storage))
 
                 // subscribe to store after state is provided
@@ -274,11 +303,7 @@ open class Analytics protected constructor(
     @JvmOverloads
     fun identify(userId: String, traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
         val identity = synchronized(userInfoLock) {
-            userInfo = userInfo.copy(userId = userId, traits = traits)
-            userInfo
-        }
-        analyticsScope.launch(analyticsDispatcher) {
-            store.dispatch(UserInfo.SetUserIdAndTraitsAction(userId, traits), UserInfo::class)
+            setUserInfoLocked(userInfo.copy(userId = userId, traits = traits))
         }
         processInternal(IdentifyEvent(userId, traits), enrichment, identity = identity)
     }
@@ -351,11 +376,7 @@ open class Analytics protected constructor(
     @JvmOverloads
     fun identify(traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
         val identity = synchronized(userInfoLock) {
-            userInfo = userInfo.copy(traits = traits)
-            userInfo
-        }
-        analyticsScope.launch(analyticsDispatcher) {
-            store.dispatch(UserInfo.SetTraitsAction(traits), UserInfo::class)
+            setUserInfoLocked(userInfo.copy(traits = traits))
         }
         processInternal(IdentifyEvent(identity.userId.orEmpty(), traits), enrichment, identity = identity)
     }
@@ -552,11 +573,8 @@ open class Analytics protected constructor(
     fun alias(newId: String, enrichment: EnrichmentClosure? = null) {
         val previous = synchronized(userInfoLock) {
             val current = userInfo
-            userInfo = current.copy(userId = newId)
+            setUserInfoLocked(current.copy(userId = newId))
             current
-        }
-        analyticsScope.launch(analyticsDispatcher) {
-            store.dispatch(UserInfo.SetUserIdAction(newId), UserInfo::class)
         }
         val event = AliasEvent(userId = newId, previousId = previous.userId ?: previous.anonymousId)
         processInternal(event, enrichment, identity = previous)
@@ -581,14 +599,6 @@ open class Analytics protected constructor(
 
         log("applying base attributes on ${Thread.currentThread().name}")
         analyticsScope.launch(analyticsDispatcher) {
-            // A traits-only identify can inherit an ID set directly on the public store.
-            // Discard that lookup if the SDK identity changed while the event was queued.
-            if (event is IdentifyEvent && event.userId.isEmpty()) {
-                val stored = store.currentState(UserInfo::class)
-                if (userInfo === identity && stored?.anonymousId == identity.anonymousId) {
-                    event.userId = stored.userId.orEmpty()
-                }
-            }
             log("processing event on ${Thread.currentThread().name}")
             val processed = timeline.process(event)
             if (bypassDataCollection && processed != null) {
@@ -659,13 +669,10 @@ open class Analytics protected constructor(
     fun reset() {
         val newAnonymousId = UUID.randomUUID().toString()
         synchronized(userInfoLock) {
-            userInfo = UserInfo(newAnonymousId, null, null)
-        }
-
-        analyticsScope.launch(analyticsDispatcher) {
-            store.dispatch(UserInfo.ResetAction(newAnonymousId), UserInfo::class)
-            timeline.applyClosure {
-                (it as? EventPlugin)?.reset()
+            setUserInfoLocked(UserInfo(newAnonymousId, null, null)) {
+                timeline.applyClosure {
+                    (it as? EventPlugin)?.reset()
+                }
             }
         }
     }

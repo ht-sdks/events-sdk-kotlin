@@ -201,6 +201,13 @@ data class UserInfo(
     var userId: String?,
     var traits: JsonObject?
 ) : State {
+    // Distinguish a snapshot already applied by Analytics from a direct store update.
+    internal var fromAnalytics = false
+        private set
+
+    internal class Publish(private val snapshot: UserInfo) : Action<UserInfo> {
+        override fun reduce(state: UserInfo) = snapshot.copy().also { it.fromAnalytics = true }
+    }
 
     companion object {
         fun defaultState(storage: Storage): UserInfo {
