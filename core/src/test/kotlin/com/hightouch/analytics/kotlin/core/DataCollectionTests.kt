@@ -296,6 +296,8 @@ class DataCollectionTests {
         analytics.identify(buildJsonObject { put("plan", "free") })
         analytics.identify(buildJsonObject { put("plan", "paid") })
         analytics.store.dispatch(UserInfo.SetUserIdAction("bob"), UserInfo::class)
+        scope.advanceUntilIdle()
+        assertEquals("bob", analytics.store.currentState(UserInfo::class)?.userId)
         analytics.identify(buildJsonObject { put("plan", "trial") })
         scope.advanceUntilIdle()
 

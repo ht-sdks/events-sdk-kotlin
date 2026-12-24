@@ -19,6 +19,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.Json.Default.decodeFromJsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import sovran.kotlin.Action
 import sovran.kotlin.Store
 import sovran.kotlin.Subscriber
 import java.util.*
@@ -54,27 +55,25 @@ open class Analytics protected constructor(
     internal var userInfo: UserInfo = UserInfo.defaultState(storage)
 
     private val userInfoLock = Any()
-    private val userInfoWriter = Mutex()
-    private var userInfoRevision = 0L
-    private var publishedRevision = 0L
+    private val userInfoWrites = Mutex()
+    @Volatile private var lastPublished: UserInfo? = null
 
-    // The dispatcher can start writes out of order. Serialize them without holding
-    // userInfoLock across a suspension, and skip any write a newer one overtook.
-    private fun setUserInfoLocked(value: UserInfo, onComplete: () -> Unit = {}): UserInfo {
-        userInfo = value
-        val revision = ++userInfoRevision
-        analyticsScope.launch(analyticsDispatcher) {
-            userInfoWriter.withLock {
-                synchronized(userInfoLock) {
-                    if (revision <= publishedRevision) return@withLock
-                    publishedRevision = revision
+    // Apply the same action immediately and in order on the store. Enter the
+    // mutex before dispatching so reset cannot overtake an earlier identify.
+    private fun updateUserInfo(action: Action<UserInfo>, onComplete: () -> Unit = {}): UserInfo =
+        synchronized(userInfoLock) {
+            val updated = action.reduce(userInfo)
+            userInfo = updated
+            analyticsScope.launch(analyticsDispatcher, start = CoroutineStart.UNDISPATCHED) {
+                userInfoWrites.withLock {
+                    store.dispatch(object : Action<UserInfo> {
+                        override fun reduce(state: UserInfo) = action.reduce(state).also { lastPublished = it }
+                    }, UserInfo::class)
                 }
-                store.dispatch(UserInfo.Publish(value), UserInfo::class)
+                onComplete()
             }
-            onComplete()
+            updated
         }
-        return value
-    }
 
     private val dataCollectionPersistMutex = Mutex()
 
@@ -182,16 +181,13 @@ open class Analytics protected constructor(
         // Setup store
         analyticsScope.launch(analyticsDispatcher) {
             store.also {
-                // Observe direct store writes before dispatch returns. Never feed an SDK
-                // notification back into the cache after a newer identify or reset.
+                it.provide(userInfo.copy())
+                // SDK snapshots are already applied. Only mirror direct store changes.
                 it.subscribe(this@Analytics, UserInfo::class, queue = Dispatchers.Unconfined) { updated ->
-                    if (updated.fromAnalytics) return@subscribe
-                    synchronized(userInfoLock) {
+                    if (updated !== lastPublished) synchronized(userInfoLock) {
                         userInfo = updated.copy()
-                        publishedRevision = ++userInfoRevision
                     }
                 }
-                it.provide(userInfo.copy())
                 it.provide(System.defaultState(configuration, storage))
 
                 // subscribe to store after state is provided
@@ -302,9 +298,7 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(userId: String, traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
-        val identity = synchronized(userInfoLock) {
-            setUserInfoLocked(userInfo.copy(userId = userId, traits = traits))
-        }
+        val identity = updateUserInfo(UserInfo.SetUserIdAndTraitsAction(userId, traits))
         processInternal(IdentifyEvent(userId, traits), enrichment, identity = identity)
     }
 
@@ -375,9 +369,7 @@ open class Analytics protected constructor(
      */
     @JvmOverloads
     fun identify(traits: JsonObject = emptyJsonObject, enrichment: EnrichmentClosure? = null) {
-        val identity = synchronized(userInfoLock) {
-            setUserInfoLocked(userInfo.copy(traits = traits))
-        }
+        val identity = updateUserInfo(UserInfo.SetTraitsAction(traits))
         processInternal(IdentifyEvent(identity.userId.orEmpty(), traits), enrichment, identity = identity)
     }
 
@@ -573,7 +565,7 @@ open class Analytics protected constructor(
     fun alias(newId: String, enrichment: EnrichmentClosure? = null) {
         val previous = synchronized(userInfoLock) {
             val current = userInfo
-            setUserInfoLocked(current.copy(userId = newId))
+            updateUserInfo(UserInfo.SetUserIdAction(newId))
             current
         }
         val event = AliasEvent(userId = newId, previousId = previous.userId ?: previous.anonymousId)
@@ -667,12 +659,9 @@ open class Analytics protected constructor(
      * user logs out
      */
     fun reset() {
-        val newAnonymousId = UUID.randomUUID().toString()
-        synchronized(userInfoLock) {
-            setUserInfoLocked(UserInfo(newAnonymousId, null, null)) {
-                timeline.applyClosure {
-                    (it as? EventPlugin)?.reset()
-                }
+        updateUserInfo(UserInfo.ResetAction()) {
+            timeline.applyClosure {
+                (it as? EventPlugin)?.reset()
             }
         }
     }
