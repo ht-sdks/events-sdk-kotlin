@@ -41,7 +41,6 @@ class StartupQueue : Plugin, Subscriber {
     override fun execute(event: BaseEvent): BaseEvent? = synchronized(queuedEvents) {
         if (started) return event
         if (queuedEvents.size >= maxSize) queuedEvents.removeFirst()
-        event.startupIdentityCaptured = true
         queuedEvents.addLast(event)
         null
     }
